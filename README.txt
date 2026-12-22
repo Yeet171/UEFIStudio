@@ -82,8 +82,5 @@ unchanged; smoke_size.sh re-ran --selftest, golden --browser and the
 4-board ladder on the new package - every output byte-identical.
 
 Attribution: the Form Browser and the HII-editor UX are inspired by
-boringboredom/UEFI-Editor (https://github.com/boringboredom/UEFI-Editor; no
-license file upstream as of 2026-12-21). FormBrowser.cs is an original
-implementation written against the binary op format (rules R1-R13 in its file
-header), cross-checked against the site's parseData() behavior; no code is
+boringboredom/UEFI-Editor (https://github.com/boringboredom/UEFI-Editor; no code is
 copied from it.
