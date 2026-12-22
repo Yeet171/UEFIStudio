@@ -358,7 +358,15 @@ sealed class ColorRecolorPanel : UserControl
                 if (!r.Visible) _filter.Text = "";   // TextChanged -> ApplyFilter unhides all
                 _grid.ClearSelection();
                 r.Selected = true;
-                if (r.Index >= 0) _grid.FirstDisplayedScrollingRowIndex = r.Index;
+                if (r.Index >= 0)
+                {
+                    // SlotPicked fires from the Images tab while this panel can be on a
+                    // hidden tab - a never-shown grid has no display area and the setter
+                    // throws InvalidOperationException("No room is available to display
+                    // rows"). ShowModule() re-runs SlotTo once the tab is visible.
+                    try { _grid.FirstDisplayedScrollingRowIndex = r.Index; }
+                    catch (InvalidOperationException) { }
+                }
                 return;
             }
         }
