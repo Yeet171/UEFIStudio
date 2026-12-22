@@ -1,0 +1,106 @@
+================================================================================
+UEFI Studio - Third-Party Notices
+================================================================================
+UEFI Studio itself is released under the MIT License (see LICENSE.txt).
+The components and upstream projects below are bundled, ported, or used as
+reference. Ported files carry a provenance line in their source header.
+
+--------------------------------------------------------------------------------
+1. 7-Zip 26.02 - C sources (vendored: third-party/7z-26.02/)
+--------------------------------------------------------------------------------
+Copyright (C) 1999-2026 Igor Pavlov.
+
+The six C files compiled into native/lzma7zenc/lzma7zenc.dll (LzmaEnc.c,
+LzFind.c, LzFindMt.c, LzFindOpt.c, Threads.c, CpuArch.c) and their headers
+each state in-file: "Igor Pavlov : Public domain". Per the 7-Zip licensing
+rules (third-party/7z-26.02/license-7zip.txt), files that state public-domain
+status in the source ARE public domain; the default-LGPL rule therefore does
+not apply to the code used here.
+
+The whole 7-Zip C/ directory is vendored (not just the compiled files) so the
+DLL build is reproducible from this repository alone:
+    native\lzma7zenc\build.bat
+
+The C# files Lzma7zEnc.cs, Lzma7zEnc.Mt.cs and LzmaEnc.cs are 1:1
+transliterations of those public-domain C sources.
+
+--------------------------------------------------------------------------------
+2. LZMA SDK decoder (public domain)
+--------------------------------------------------------------------------------
+LzmaDec.c lineage, Igor Pavlov - public domain ("LZMA SDK is placed in the
+public domain"). Lzma.cs is a field-for-field C# port of it.
+
+--------------------------------------------------------------------------------
+3. UEFITool - BSD 2-Clause License
+--------------------------------------------------------------------------------
+Copyright (c) 2015, Nikolaj Schlej
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Used by: Tiano.cs (Tiano/EFI-1.1 unpack), TianoPack.cs (pack side), and the
+FV/FFS section-walk semantics of FfWalker.cs (ported via the in-project
+fvwalk.py prototype from UEFITool common/ffsparser.cpp + ffs.h).
+Upstream: https://github.com/LongSoft/UEFITool
+
+--------------------------------------------------------------------------------
+4. IFRExtractor-RS 1.6.1 - BSD 2-Clause License
+--------------------------------------------------------------------------------
+Copyright (c) 2018, LongSoft
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Used by: HiiScan.cs, HiiStrings.cs and IfrParser.cs are transcriptions of the
+Rust original (src/main.rs, src/uefi_parser.rs; nom 4.2.3 parser-combinator
+style rewritten as an explicit cursor), preserving every parsing quirk.
+Upstream: https://github.com/LongSoft/IFRExtractor-RS
+
+--------------------------------------------------------------------------------
+5. .NET runtime
+--------------------------------------------------------------------------------
+The trimmed self-contained package ships a trimmed .NET 10 runtime inside; the
+framework-dependent package does not (it requires the system .NET 10 Desktop
+Runtime). The runtime is licensed under the MIT License by Microsoft, together
+with third-party components carrying their own licenses (e.g. ICU under the
+Unicode/ICU license). Full list:
+https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
+https://github.com/dotnet/runtime/blob/main/docs/corefx/ThirdPartyNotices.txt

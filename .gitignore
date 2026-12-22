@@ -1,0 +1,14 @@
+# Build output
+bin/
+obj/
+
+# Per-user Visual Studio settings
+*.user
+
+# Scratch logs
+smoke2_err.txt
+*_out.txt
+
+# Native build intermediates (keep the DLL and sources)
+native/lzma7zenc/*.exp
+native/lzma7zenc/*.lib
