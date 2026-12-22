@@ -1,7 +1,13 @@
 // ImageSwapMode.cs — headless image-swap modes.
 //
 //   UEFIStudio.exe --imglist <rom> [--sec=0xOFF] [--dumpdir=dir]
-//   UEFIStudio.exe --imgswap <rom> (--slot=N --file=img)... [--out=rom] [--sec=0xOFF]
+//   UEFIStudio.exe --imgswap <rom> (--slot=N --file=img)... [--out=rom] [--sec=0xOFF] [--allowjpeg]
+//
+// --allowjpeg: by default an image that cannot be placed in its OWN format (PNG slot +
+// PNG file that busts the byte budget / stream floor in every lossless re-encode) makes the
+// CLI SKIP that pair with a warning - the slot keeps its factory image, so PNG stays PNG
+// and transparency survives. --allowjpeg restores the old convert-at-all-costs behavior
+// (JPEG quality ladder converts the image even across formats).
 //
 // Target section: --sec, else the image-rich LZMA section (most slots from Scan; the largest
 // decoded section is the tie-break/fallback - F4b: blob2 30.4 MB/521 slots must beat blob1
@@ -30,11 +36,13 @@ static class ImageSwapMode
             string? romPath = args.Length > 1 && !args[1].StartsWith("--") ? args[1] : null;
             string? dumpDir = null, outPath = null;
             int? secOpt = null;
+            bool allowJpeg = false;
             var pairs = new List<(int Slot, string File)>();
             int? pendingSlot = null;
             for (int i = 1; i < args.Length; i++)
             {
-                if (args[i].StartsWith("--dumpdir=", StringComparison.OrdinalIgnoreCase)) dumpDir = args[i][10..];
+                if (args[i].Equals("--allowjpeg", StringComparison.OrdinalIgnoreCase)) allowJpeg = true;
+                else if (args[i].StartsWith("--dumpdir=", StringComparison.OrdinalIgnoreCase)) dumpDir = args[i][10..];
                 else if (args[i].StartsWith("--out=", StringComparison.OrdinalIgnoreCase)) outPath = args[i][6..];
                 else if (args[i].StartsWith("--sec=", StringComparison.OrdinalIgnoreCase)) secOpt = Convert.ToInt32(args[i][6..], 16);
                 else if (args[i].StartsWith("--slot=", StringComparison.OrdinalIgnoreCase)) pendingSlot = int.Parse(args[i][7..]);
@@ -48,7 +56,7 @@ static class ImageSwapMode
             if (romPath == null)
                 throw new Usage(listMode
                     ? "--imglist <rom> [--sec=0xOFF] [--dumpdir=dir]"
-                    : "--imgswap <rom> (--slot=N --file=img)... [--out=rom] [--sec=0xOFF]");
+                    : "--imgswap <rom> (--slot=N --file=img)... [--out=rom] [--sec=0xOFF] [--allowjpeg]");
             byte[] rom = File.ReadAllBytes(romPath);
             Console.WriteLine($"== {(listMode ? "ImgList" : "ImgSwap")}Mode: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) ==");
 
@@ -193,6 +201,7 @@ static class ImageSwapMode
             var splices = new Dictionary<int, SpliceEvent>();
             var logoWork = new Dictionary<int, (byte[] Orig, byte[] New)>();
             var swTotal = System.Diagnostics.Stopwatch.StartNew();
+            int skipped = 0;
             foreach (var (slotIdx, file) in pairs)
             {
                 if (slotIdx < 0 || slotIdx >= slots.Count)
@@ -202,13 +211,26 @@ static class ImageSwapMode
                 byte[] img = File.ReadAllBytes(file);
                 Console.WriteLine();
                 Console.WriteLine($"   slot {slotIdx} <- {Path.GetFileName(file)} ({img.Length:N0} B, {ImageSwap.DetectKind(img, 0)})");
-                var so = ImageSwap.Swap(slot, img, m => Console.WriteLine($"      {m}"));
+                ImageSwap.SwapOut so;
+                try
+                {
+                    so = ImageSwap.Swap(slot, img, m => Console.WriteLine($"      {m}"), allowJpeg);
+                }
+                catch (ImageSwapInfeasibleException ex)
+                {
+                    // Format-infeasible: no lossless same-format fit and JPEG conversion is
+                    // off (the default). Skip the pair - the slot keeps its factory image.
+                    skipped++;
+                    Console.WriteLine($"      SKIP: {ex.Message}");
+                    Console.WriteLine("      WARNING: slot keeps its factory image (no lossless same-format fit; --allowjpeg converts to JPEG anyway)");
+                    continue;
+                }
                 RouteSwapOut(so, slotIdx, patches, splices, logoWork);
                 Console.WriteLine($"      => {so.Note}");
                 if (so.GapFallback) Console.WriteLine("      WARNING: in-section gap - hardware-unverified framing");
             }
             swTotal.Stop();
-            Console.WriteLine($"\n   surgery total: {swTotal.ElapsedMilliseconds:N0} ms - {patches.Count} patch(es), {splices.Count} splice(s), {logoWork.Count} content-replacement(s)");
+            Console.WriteLine($"\n   surgery total: {swTotal.ElapsedMilliseconds:N0} ms - {patches.Count} patch(es), {splices.Count} splice(s), {logoWork.Count} content-replacement(s), {skipped} skipped");
 
             // ---- rebuild (blob target: splices + patches in one pass).
             var spliceList = splices.Values.OrderBy(e => e.Off).ToList();
@@ -349,12 +371,12 @@ static class ImageSwapMode
 
             Console.WriteLine($"   md5 in  {Md5(rom)}");
             Console.WriteLine($"   md5 out {Md5(rep.Rom)}");
-            Console.WriteLine(same ? "IMGSWAP PASS" : "IMGSWAP VERIFY FAIL");
+            Console.WriteLine(same ? $"IMGSWAP PASS ({pairs.Count - skipped}/{pairs.Count} pairs swapped, {skipped} skipped)" : "IMGSWAP VERIFY FAIL");
             return same ? 0 : 2;
         }
         catch (Usage u)
         {
-            Console.Error.WriteLine($"usage: {(args.Length > 0 && args[0] == "--imglist" ? "UEFIStudio --imglist <rom> [--sec=0xOFF] [--dumpdir=dir]" : "UEFIStudio --imgswap <rom> (--slot=N --file=img)... [--out=rom] [--sec=0xOFF]")}  ({u.Message})");
+            Console.Error.WriteLine($"usage: {(args.Length > 0 && args[0] == "--imglist" ? "UEFIStudio --imglist <rom> [--sec=0xOFF] [--dumpdir=dir]" : "UEFIStudio --imgswap <rom> (--slot=N --file=img)... [--out=rom] [--sec=0xOFF] [--allowjpeg]")}  ({u.Message})");
             return 1;
         }
         catch (Exception ex)

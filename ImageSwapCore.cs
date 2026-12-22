@@ -42,10 +42,15 @@
 //
 // Swap(slot, img) dispatches on the model. Section slots build new content pinned to the
 // ORIGINAL content length:
-//   smaller image -> pad: JPEG = COM segments before the final EOI; PNG = private
-//     ancillary chunk "bfP0" before IEND; anything else = trailing bytes.
-//   larger image  -> JPEG quality sweep (lossy is fine), incl. conversion of any
-//     other format to JPEG.
+//   smaller image -> pad: JPEG = COM segments before the final EOI; PNG = factory-grammar
+//     re-emit (PngFactory) with bfP0/trailing fallbacks; anything else = trailing bytes.
+//   does not fit (byte budget or stream floor) -> format-preserving rescue ladder:
+//     a PNG input first tries lossless re-encodes (PngEncode: GDI+ + manual filter /
+//     deflate variants, alpha kept), so PNG slots stay PNG; then the JPEG quality ladder
+//     runs - same-format for JPEG inputs, cross-format conversion otherwise - gated by
+//     allowJpegConvert (GUI default true; the CLI skips the pair instead, via
+//     ImageSwapInfeasibleException, unless --allowjpeg). Inputs whose format has no lossless
+//     ladder of their own (BMP/GIF/Raw) are never converted unless that gate is open.
 //   Then entropy tuning: pad = (pad-M) binary-alphabet bytes + M full-entropy
 //   "dither" bytes; bisect M, then seed-sweep at the boundary, then single-byte
 //   hill-climb until Lzma7zEnc's stream hits the original stream length EXACTLY.
@@ -62,6 +67,15 @@ namespace BiosEditor;
 
 using System.Drawing;
 using System.Drawing.Imaging;
+
+/// <summary>Thrown when NO placement variant can fit a slot: the image busts the byte
+/// budget (and/or the stream floor) in every offered format. Batch callers (the CLI) turn
+/// this into a per-pair SKIP - the slot keeps its factory image; structural and internal
+/// errors stay plain InvalidOperationException and remain fatal.</summary>
+public sealed class ImageSwapInfeasibleException : InvalidOperationException
+{
+    public ImageSwapInfeasibleException(string message) : base(message) { }
+}
 
 static class ImageSwap
 {
@@ -865,6 +879,7 @@ static class ImageSwap
             // Record chain walk: [u8 0x18/0x19][u32 LE len][image], natural end exact for JPEG/PNG.
             int o = recArea;
             int count = 0;
+            int recStart = recs.Count;   // records added by THIS leaf's walk (dropped if the leaf is rejected below)
             while (o + 5 <= leafEnd)
             {
                 byte t = d[o];
@@ -889,7 +904,15 @@ static class ImageSwap
             }
             if (count == 0) { if (RawDbg) Console.Error.WriteLine($"[raw]   leaf {ldi}: chain empty at 0x{o:X8} (type 0x{d[o]:X2})"); continue; }
             int tail = leafEnd - o;
-            if (tail < 0 || tail > 8) { if (RawDbg) Console.Error.WriteLine($"[raw]   leaf {ldi}: tail {tail} outside [0,8]"); continue; }   // end-marker slack window
+            if (tail < 0 || tail > 8)
+            {
+                // Leaf rejected AFTER its records were added: drop those records too, or they keep a
+                // LeafIdx pointing at a leaf that never made the list (crash if past the end, or a
+                // silent wrong-leaf collision when a LATER leaf is validated into that slot).
+                if (RawDbg) Console.Error.WriteLine($"[raw]   leaf {ldi}: tail {tail} outside [0,8]; dropping {count} rec(s) added by this leaf");
+                recs.RemoveRange(recStart, recs.Count - recStart);
+                continue;
+            }   // end-marker slack window
             leaves.Add(new PeLeaf { LeafHdr = leafHdr, DataEntryOff = deOff, CurSize = leafSize, CurA = a });
         }
         if (recs.Count == 0) { Bail($"no records ({leaves.Count} leaves validated, {dirLeaves.Count} dir leaves)"); return null; }
@@ -1091,16 +1114,20 @@ static class ImageSwap
 
     static int _swapSeq;
 
-    public static SwapOut Swap(Slot slot, byte[] img, Action<string>? progress = null)
+    // allowJpegConvert: when the as-is image and the lossless same-format rescue ladder both
+    // fail, may the JPEG quality ladder convert the image to JPEG anyway? GUI default true
+    // (historical behavior); the CLI passes false so infeasible pairs SKIP instead (the user
+    // can re-run with --allowjpeg for the old convert-at-all-costs behavior).
+    public static SwapOut Swap(Slot slot, byte[] img, Action<string>? progress = null, bool allowJpegConvert = true)
     {
         var so = slot.Model switch
         {
-            SlotModel.StoreRecord => StoreSwap(slot, img, progress),
-            SlotModel.ContainerItem => ContSwap(slot, img, progress),
+            SlotModel.StoreRecord => StoreSwap(slot, img, allowJpegConvert, progress),
+            SlotModel.ContainerItem => ContSwap(slot, img, allowJpegConvert, progress),
             SlotModel.RawRecord => RawSwap(slot, img, progress),
             SlotModel.FreeformRec => FreeformSwap(slot, img, progress),
-            SlotModel.GalleryRec => GallerySwap(slot, img, progress),
-            _ => SectionSwap(slot, img, progress),
+            SlotModel.GalleryRec => GallerySwap(slot, img, allowJpegConvert, progress),
+            _ => SectionSwap(slot, img, allowJpegConvert, progress),
         };
         so.Seq = Interlocked.Increment(ref _swapSeq);
         return so;
@@ -1116,7 +1143,7 @@ static class ImageSwap
         if (slot.Raw == null || slot.Rec == null)
             throw new InvalidOperationException($"slot {slot.Idx}: RawRecord missing bank/record state");
         if (img.Length < 4 || img.Length > 0xFFFFFFF0)
-            throw new InvalidOperationException($"slot {slot.Idx}: image {img.Length:N0} B outside record length range");
+            throw new ImageSwapInfeasibleException($"slot {slot.Idx}: image {img.Length:N0} B outside record length range");
         var instances = new List<Slot> { slot };
         instances.AddRange(slot.TwinSlots);
         var outs = new List<SwapOut>();
@@ -1305,7 +1332,7 @@ static class ImageSwap
         long clenOld = s.Content[0] | ((long)s.Content[1] << 8) | ((long)s.Content[2] << 16);
         long clenNew = clenOld + (imgRegion - budget);
         if (clenNew < 4 || clenNew > 0xFFFFFF)
-            throw new InvalidOperationException($"slot {s.Idx}: le24' {clenNew:N0} out of range");
+            throw new ImageSwapInfeasibleException($"slot {s.Idx}: le24' {clenNew:N0} out of range (image too large for the record)");
         content[0] = (byte)(clenNew & 0xFF);
         content[1] = (byte)((clenNew >> 8) & 0xFF);
         content[2] = (byte)((clenNew >> 16) & 0xFF);
@@ -1315,7 +1342,7 @@ static class ImageSwap
         byte[] framed = Lzma7zEnc.Encode(content, 0, content.Length, s.Lc, s.Lp, s.Pb, s.Dict, writeEndMark: false, numThreads: Lzma7zEnc.MtThreads);
         long rszNew = doff + framed.Length;
         if (rszNew > 0xFFFFFF)
-            throw new InvalidOperationException($"slot {s.Idx}: section size' {rszNew:N0} > 0xFFFFFF");
+            throw new ImageSwapInfeasibleException($"slot {s.Idx}: section size' {rszNew:N0} > 0xFFFFFF (image too large for the record)");
         // Current record bytes: pristine header verbatim + new framing (scanned records only;
         // content-replacement targets carry no record in the blob).
         byte[]? curRec = null;
@@ -1354,7 +1381,7 @@ static class ImageSwap
         return so;
     }
 
-    static SwapOut SectionSwap(Slot slot, byte[] img, Action<string>? progress = null)
+    static SwapOut SectionSwap(Slot slot, byte[] img, bool allowJpegConvert, Action<string>? progress = null)
     {
         int budget = slot.ContentLen - 4;
         if (budget < 8) throw new InvalidOperationException($"slot {slot.Idx}: content budget {budget} too small");
@@ -1385,14 +1412,16 @@ static class ImageSwap
                 if (okSeed >= 0) { imgUse = img; useKind = ikind; fitNote = "as-is"; seedBase = okSeed; }
                 else
                 {
-                    var (ci, ck, cn) = JpegSweep(slot, img, ikind, budget, target, EncLen, (c, k2, p) => BuildContent(slot, c, k2, p), progress);
+                    var (ci, ck, cn) = FallbackVariant(slot, img, ikind, budget, target, true, EncLen,
+                        (c, k2, p) => BuildContent(slot, c, k2, p), allowJpegConvert, progress);
                     imgUse = ci; useKind = ck; fitNote = cn; seedBase = 7;
                 }
             }
         }
         else
         {
-            var (ci, ck, cn) = JpegSweep(slot, img, ikind, budget, target, EncLen, (c, k2, p) => BuildContent(slot, c, k2, p), progress);
+            var (ci, ck, cn) = FallbackVariant(slot, img, ikind, budget, target, true, EncLen,
+                (c, k2, p) => BuildContent(slot, c, k2, p), allowJpegConvert, progress);
             imgUse = ci; useKind = ck; fitNote = cn; seedBase = 7;
         }
         int pad = budget - imgUse.Length;
@@ -1409,7 +1438,7 @@ static class ImageSwap
         {
             // Phase A guaranteed floor <= target for the chosen variant; a sweep candidate can
             // still miss when pad==0 leaves nothing to tune. Surface it clearly.
-            throw new InvalidOperationException(
+            throw new ImageSwapInfeasibleException(
                 $"slot {slot.Idx}: variant '{fitNote}' streams {s0 - target:N0} B over budget with pad {pad:N0} - " +
                 $"no tuning room; pick a different image");
         }
@@ -1500,7 +1529,7 @@ static class ImageSwap
             (stream == target ? "stream EXACT" :
              $"stream {target - stream:N0} B short - in-section gap (usize-capped decoders safe, hardware-unverified)");
         if (stream > target)
-            throw new InvalidOperationException($"slot {slot.Idx}: stream {stream - target:N0} B OVER budget after tuning ({fitNote})");
+            throw new ImageSwapInfeasibleException($"slot {slot.Idx}: stream {stream - target:N0} B OVER budget after tuning ({fitNote})");
 
         // verify: framed decodes back to the pinned content
         var dec = LzmaDecoder.TryDecode(finalFramed, 0, finalFramed.Length);
@@ -1516,7 +1545,7 @@ static class ImageSwap
     // SHARED parent content and the whole store section is re-encoded. The section's
     // stream length is pinned: a short stream becomes an FF gap up to the old section
     // end (V12b hardware-proven framing), so the blob layout stays invariant.
-    static SwapOut StoreSwap(Slot slot, byte[] img, Action<string>? progress = null)
+    static SwapOut StoreSwap(Slot slot, byte[] img, bool allowJpegConvert, Action<string>? progress = null)
     {
         int budget = slot.PngSize;
         if (budget < 8) throw new InvalidOperationException($"slot {slot.Idx}: store image budget {budget:N0} too small");
@@ -1555,22 +1584,22 @@ static class ImageSwap
                 if (okSeed >= 0) { imgUse = img; useKind = ikind; fitNote = "as-is"; }
                 else
                 {
-                    var (ci, ck, cn) = JpegSweep(slot, img, ikind, budget, target,
-                        c => EncLen(c, false), (c, k2, p) => Build(c, k2, p), progress);
+                    var (ci, ck, cn) = FallbackVariant(slot, img, ikind, budget, target, true,
+                        c => EncLen(c, false), (c, k2, p) => Build(c, k2, p), allowJpegConvert, progress);
                     imgUse = ci; useKind = ck; fitNote = cn;
                 }
             }
             else
             {
-                var (ci, ck, cn) = JpegSweep(slot, img, ikind, budget, target,
-                    c => EncLen(c, false), (c, k2, p) => Build(c, k2, p), progress);
+                var (ci, ck, cn) = FallbackVariant(slot, img, ikind, budget, target, true,
+                    c => EncLen(c, false), (c, k2, p) => Build(c, k2, p), allowJpegConvert, progress);
                 imgUse = ci; useKind = ck; fitNote = cn;
             }
         }
         else
         {
-            var (ci, ck, cn) = JpegSweep(slot, img, ikind, budget, target,
-                c => EncLen(c, false), (c, k2, p) => Build(c, k2, p), progress);
+            var (ci, ck, cn) = FallbackVariant(slot, img, ikind, budget, target, true,
+                c => EncLen(c, false), (c, k2, p) => Build(c, k2, p), allowJpegConvert, progress);
             imgUse = ci; useKind = ck; fitNote = cn;
         }
         int pad = budget - imgUse.Length;
@@ -1590,7 +1619,7 @@ static class ImageSwap
             int streamU = framedU.Length - 13;
             if (streamU <= target) { framed = framedU; useMarked = false; stream = streamU; }
             else
-                throw new InvalidOperationException(
+                throw new ImageSwapInfeasibleException(
                     $"slot {slot.Idx}: store re-encode over the pinned stream {target:N0} - " +
                     $"marked +{streamM - target:N0} B, unmarked +{streamU - target:N0} B; pick a smaller image");
         }
@@ -1635,7 +1664,7 @@ static class ImageSwap
     // opaque 17 B prefix and the u24 length) is preserved verbatim and the data region
     // is pinned to its original length - the blob layout is invariant and RomWriter's
     // single big blob re-encode carries the change. No item-level re-encode.
-    static SwapOut ContSwap(Slot slot, byte[] img, Action<string>? progress = null)
+    static SwapOut ContSwap(Slot slot, byte[] img, bool allowJpegConvert, Action<string>? progress = null)
     {
         int budget = slot.ImgLen;
         if (budget < 8) throw new InvalidOperationException($"slot {slot.Idx}: container data budget {budget:N0} too small");
@@ -1650,30 +1679,9 @@ static class ImageSwap
         else
         {
             // Byte-fit only (no stream floor - the item pins the data length, not a stream).
-            using var ms0 = new MemoryStream(img);
-            using var gimg = Image.FromStream(ms0);
-            var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
-            string conv = ikind == ImgKind.Jpeg ? "" : $" (converted {ikind})";
-            byte[]? pick = null; string pickNote = "";
-            int bestLen = int.MaxValue, bestQ = -1;
-            foreach (int q in QualityLadder)
-            {
-                using var ms = new MemoryStream();
-                using (var ep = new EncoderParameters(1))
-                {
-                    ep.Param[0] = new EncoderParameter(Encoder.Quality, (long)q);
-                    gimg.Save(ms, codec, ep);
-                }
-                byte[] cand = ms.ToArray();
-                progress?.Invoke($"sweep: JPEG q={q} -> {cand.Length:N0} B (budget {budget:N0}){conv}");
-                if (cand.Length < bestLen) { bestLen = cand.Length; bestQ = q; }
-                if (cand.Length <= budget) { pick = cand; pickNote = $"JPEG q={q} ({cand.Length:N0} B){conv}"; break; }
-            }
-            if (pick == null)
-                throw new InvalidOperationException(
-                    $"slot {slot.Idx}: image too large - no JPEG quality (down to q=1{conv}) fits budget {budget:N0} B " +
-                    $"(smallest q={bestQ} is {bestLen:N0} B, {bestLen - budget:N0} B over)");
-            imgUse = pick; useKind = ImgKind.Jpeg; fitNote = pickNote;
+            var (ci, ck, cn) = FallbackVariant(slot, img, ikind, budget, 0, false,
+                _ => 0, (c, _, _) => c, allowJpegConvert, progress);
+            imgUse = ci; useKind = ck; fitNote = cn;
         }
         int pad = budget - imgUse.Length;
         byte[] data = new byte[budget];
@@ -1707,7 +1715,7 @@ static class ImageSwap
     // is observed (G-A 02/04/07; G-B 18=JPEG/19=PNG on B650); G-C's u8 (0x19 on every
     // format) stays verbatim. DIB slots keep their 20 B opaque prefix and get a canonical
     // info header + pinned pixel area (any GDI+-openable input converts via BMP).
-    static SwapOut GallerySwap(Slot slot, byte[] img, Action<string>? progress = null)
+    static SwapOut GallerySwap(Slot slot, byte[] img, bool allowJpegConvert, Action<string>? progress = null)
     {
         int hdr = slot.HdrSize;              // 8 G-A / 5 G-B / 4 G-C
         int budget = slot.ImgLen;
@@ -1761,7 +1769,7 @@ static class ImageSwap
             int rowBytes = ((origW * 32 + 31) / 32) * 4;
             if (pixBudget < rowBytes) throw new InvalidOperationException($"slot {slot.Idx}: DIB record {budget:N0} B too small for header {22 + biSize} + one {rowBytes}-B row");
             if (pixLen > pixBudget)
-                throw new InvalidOperationException(
+                throw new ImageSwapInfeasibleException(
                     $"slot {slot.Idx}: DIB pixels {pixLen:N0} B over the pinned pixel budget {pixBudget:N0} B (max {pixBudget / rowBytes} rows at {origW}px 32bpp) - use a smaller image");
             Array.Copy(bmp, pixStart, region, data + 22 + biSize, pixLen);   // tail beyond = original bytes (mask/pad preserved)
             var soD = new SwapOut
@@ -1785,30 +1793,9 @@ static class ImageSwap
         else
         {
             // Byte-fit only (no stream floor - the record pins the image length, not a stream).
-            using var ms0 = new MemoryStream(img);
-            using var gimg = Image.FromStream(ms0);
-            var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
-            string conv = ikind == ImgKind.Jpeg ? "" : $" (converted {ikind})";
-            byte[]? pick = null; string pickNote = "";
-            int bestLen = int.MaxValue, bestQ = -1;
-            foreach (int q in QualityLadder)
-            {
-                using var ms = new MemoryStream();
-                using (var ep = new EncoderParameters(1))
-                {
-                    ep.Param[0] = new EncoderParameter(Encoder.Quality, (long)q);
-                    gimg.Save(ms, codec, ep);
-                }
-                byte[] cand = ms.ToArray();
-                progress?.Invoke($"sweep: JPEG q={q} -> {cand.Length:N0} B (budget {budget:N0}){conv}");
-                if (cand.Length < bestLen) { bestLen = cand.Length; bestQ = q; }
-                if (cand.Length <= budget) { pick = cand; pickNote = $"JPEG q={q} ({cand.Length:N0} B){conv}"; break; }
-            }
-            if (pick == null)
-                throw new InvalidOperationException(
-                    $"slot {slot.Idx}: image too large - no JPEG quality (down to q=1{conv}) fits budget {budget:N0} B " +
-                    $"(smallest q={bestQ} is {bestLen:N0} B, {bestLen - budget:N0} B over)");
-            imgUse = pick; useKind = ImgKind.Jpeg; fitNote = pickNote;
+            var (ci, ck, cn) = FallbackVariant(slot, img, ikind, budget, 0, false,
+                _ => 0, (c, _, _) => c, allowJpegConvert, progress);
+            imgUse = ci; useKind = ck; fitNote = cn;
         }
         int pad = budget - imgUse.Length;
         PlaceImage(imgUse, useKind, MakePad(pad, 0, 7), region, hdr, budget);
@@ -1862,10 +1849,53 @@ static class ImageSwap
         return so;
     }
 
-    // JPEG quality ladder: first candidate that fits the byte budget AND clears the stream floor.
+    // Fallback variant picker - runs ONLY when the as-is image failed Phase A (over the byte
+    // budget, or every pad seed 1..60 missed the stream floor). Order:
+    //   1. same-format lossless rescue: a PNG input is re-encoded losslessly (PngEncode -
+    //      GDI+ plus manual filter/deflate variants, alpha kept) so PNG slots stay PNG;
+    //      each candidate is acceptance-tested exactly like the as-is path (byte budget, and
+    //      the stream floor at seed 7 when the model has one).
+    //   2. the JPEG quality ladder (JpegSweep): same-format for JPEG inputs, and the
+    //      cross-format conversion for everything else - gated by allowJpegConvert, or run
+    //      ungated when the slot's own format IS JPEG (then converting preserves format).
+    //   3. otherwise ImageSwapInfeasibleException -> batch callers SKIP the pair (the slot
+    //      keeps its factory image); --allowjpeg re-opens the conversion.
+    // hasFloor=false models (container/gallery: the item/record pins the data length, not a
+    // stream) skip the stream check entirely - byte-fit only.
+    static (byte[] Img, ImgKind Kind, string Note) FallbackVariant(Slot slot, byte[] img, ImgKind ikind,
+        int budget, int target, bool hasFloor, Func<byte[], int> streamLenOf,
+        Func<byte[], ImgKind, byte[], byte[]> build, bool allowJpegConvert, Action<string>? progress)
+    {
+        if (ikind == ImgKind.Png)
+        {
+            int n = 0;
+            foreach (var cand in PngEncode.Candidates(img))
+            {
+                n++;
+                progress?.Invoke($"sweep: PNG re-encode #{n} -> {cand.Length:N0} B (budget {budget:N0})");
+                if (cand.Length > budget) continue;
+                if (hasFloor)
+                {
+                    int pad = budget - cand.Length;
+                    if (streamLenOf(build(cand, ImgKind.Png, MakePad(pad, 0, 7))) > target) continue;
+                }
+                return (cand, ImgKind.Png, $"PNG re-encode #{n} ({cand.Length:N0} B)");
+            }
+            progress?.Invoke("sweep: no lossless PNG re-encode fits - falling back");
+        }
+        if (ikind == ImgKind.Jpeg || allowJpegConvert || slot.Kind == ImgKind.Jpeg)
+            return JpegSweep(slot, img, ikind, budget, target, hasFloor, streamLenOf, build, progress);
+        throw new ImageSwapInfeasibleException(
+            $"slot {slot.Idx}: {ikind} image ({img.Length:N0} B) cannot be placed losslessly - " +
+            $"budget {budget:N0} B{(hasFloor ? $", stream floor {target:N0} B" : "")} unreachable and the slot format is " +
+            $"{slot.KindName} (JPEG conversion off); pass --allowjpeg to convert to JPEG anyway");
+    }
+
+    // JPEG quality ladder: first candidate that fits the byte budget AND (hasFloor) clears
+    // the stream floor. hasFloor=false (byte-fit-only models): first quality <= budget wins.
     // `build` assembles the candidate content (section: BuildContent; store: whole-store rebuild).
     static (byte[] Img, ImgKind Kind, string Note) JpegSweep(Slot slot, byte[] img, ImgKind ikind, int budget, int target,
-        Func<byte[], int> streamLenOf, Func<byte[], ImgKind, byte[], byte[]> build, Action<string>? progress)
+        bool hasFloor, Func<byte[], int> streamLenOf, Func<byte[], ImgKind, byte[], byte[]> build, Action<string>? progress)
     {
         using var ms0 = new MemoryStream(img);
         using var gimg = Image.FromStream(ms0);
@@ -1889,6 +1919,8 @@ static class ImageSwap
             progress?.Invoke($"sweep: JPEG q={q} -> {cand.Length:N0} B (budget {budget:N0}){conv}");
             if (cand.Length < bestLen) { bestLen = cand.Length; bestQ = q; }
             if (cand.Length > budget) continue;
+            if (!hasFloor)
+                return (cand, ImgKind.Jpeg, $"JPEG q={q} ({cand.Length:N0} B){conv}");
             fitCount++;
             int pad = budget - cand.Length;
             int sl = streamLenOf(build(cand, ImgKind.Jpeg, MakePad(pad, 0, 7)));
@@ -1896,11 +1928,15 @@ static class ImageSwap
                 return (cand, ImgKind.Jpeg, $"JPEG q={q} ({cand.Length:N0} B){conv}");
             if (sl - target < overBest) { overBest = sl - target; overBestQ = q; overBestLen = cand.Length; }
         }
+        if (!hasFloor)
+            throw new ImageSwapInfeasibleException(
+                $"slot {slot.Idx}: image too large - no JPEG quality (down to q=1{conv}) fits budget {budget:N0} B " +
+                $"(smallest q={bestQ} is {bestLen:N0} B, {bestLen - budget:N0} B over)");
         if (fitCount == 0)
-            throw new InvalidOperationException(
+            throw new ImageSwapInfeasibleException(
                 $"slot {slot.Idx}: image never fits budget {budget:N0} B - smallest JPEG q={bestQ}{conv} is " +
                 $"{bestLen:N0} B ({bestLen - budget:N0} B over); the stream floor {target:N0} B is unreachable at any quality");
-        throw new InvalidOperationException(
+        throw new ImageSwapInfeasibleException(
             $"slot {slot.Idx}: image fits budget {budget:N0} B but no quality clears the stream floor {target:N0} B - " +
             $"best of {fitCount} fitting qualities is +{overBest:N0} B over (q={overBestQ}, {overBestLen:N0} B); use a smaller image");
     }
@@ -1929,6 +1965,8 @@ static class ImageSwap
     // end pos. JPEG = COM segments before the final EOI; PNG = private ancillary chunk
     // "bfP0" before IEND; anything else = trailing bytes. (Extracted from BuildContent so
     // store/container surgery can place into their own buffers at their own offsets.)
+    static bool sFactoryFailNoted;
+
     static int PlaceImage(byte[] img, ImgKind ikind, byte[] padBytes, byte[] buf, int pos, int budget)
     {
         int pad = padBytes.Length;
@@ -1957,21 +1995,38 @@ static class ImageSwap
         }
         else if (ikind == ImgKind.Png && pad > 0)
         {
-            int iend = LastIend(img, 0, img.Length);
-            if (iend >= 0 && pad >= 12)
+            // Factory-grammar mode (PngFactory): re-emit the user PNG as the minimal chunk
+            // sequence factory records use (IHDR [+sRGB/PLTE/tRNS] + IDAT<=8192 + IEND) at
+            // EXACTLY budget bytes - the shortfall is absorbed inside the zlib stream as an
+            // appended stored-block pad (deflate bit surgery), so no gAMA/pHYs/bfP0 or
+            // unknown chunks reach the firmware decoder (X670E black-skin fix). The surgery
+            // pad consumes padBytes[0..N], keeping the pad-tuning loops functional. Any
+            // infeasibility -> null -> the bfP0 path below (byte-identical to the old behavior).
+            byte[]? fac = PngFactory.TryMake(img, budget, padBytes);
+            if (fac != null)
             {
-                int dataLen = pad - 12;
-                Array.Copy(img, 0, buf, pos, iend); pos += iend;
-                buf[pos++] = (byte)((dataLen >> 24) & 0xFF); buf[pos++] = (byte)((dataLen >> 16) & 0xFF);
-                buf[pos++] = (byte)((dataLen >> 8) & 0xFF); buf[pos++] = (byte)(dataLen & 0xFF);
-                buf[pos++] = (byte)'b'; buf[pos++] = (byte)'f'; buf[pos++] = (byte)'P'; buf[pos++] = (byte)'0';
-                int typeAt = pos - 4;
-                Array.Copy(padBytes, 0, buf, pos, dataLen); pos += dataLen;
-                uint crc = Crc32(buf, typeAt, dataLen + 4);
-                buf[pos++] = (byte)((crc >> 24) & 0xFF); buf[pos++] = (byte)((crc >> 16) & 0xFF);
-                buf[pos++] = (byte)((crc >> 8) & 0xFF); buf[pos++] = (byte)(crc & 0xFF);
-                Array.Copy(img, iend, buf, pos, img.Length - iend); pos += img.Length - iend;
+                Array.Copy(fac, 0, buf, pos, budget); pos += budget;
                 structural = true;
+            }
+            else
+            {
+                if (!sFactoryFailNoted) { sFactoryFailNoted = true; Console.Error.WriteLine($"[pngfactory] bfP0 fallback: {PngFactory.LastFail}"); }
+                int iend = LastIend(img, 0, img.Length);
+                if (iend >= 0 && pad >= 12)
+                {
+                    int dataLen = pad - 12;
+                    Array.Copy(img, 0, buf, pos, iend); pos += iend;
+                    buf[pos++] = (byte)((dataLen >> 24) & 0xFF); buf[pos++] = (byte)((dataLen >> 16) & 0xFF);
+                    buf[pos++] = (byte)((dataLen >> 8) & 0xFF); buf[pos++] = (byte)(dataLen & 0xFF);
+                    buf[pos++] = (byte)'b'; buf[pos++] = (byte)'f'; buf[pos++] = (byte)'P'; buf[pos++] = (byte)'0';
+                    int typeAt = pos - 4;
+                    Array.Copy(padBytes, 0, buf, pos, dataLen); pos += dataLen;
+                    uint crc = Crc32(buf, typeAt, dataLen + 4);
+                    buf[pos++] = (byte)((crc >> 24) & 0xFF); buf[pos++] = (byte)((crc >> 16) & 0xFF);
+                    buf[pos++] = (byte)((crc >> 8) & 0xFF); buf[pos++] = (byte)(crc & 0xFF);
+                    Array.Copy(img, iend, buf, pos, img.Length - iend); pos += img.Length - iend;
+                    structural = true;
+                }
             }
         }
         if (!structural)
@@ -2046,7 +2101,7 @@ static class ImageSwap
         }
         return t;
     }
-    static uint Crc32(byte[] d, int off, int len)
+    internal static uint Crc32(byte[] d, int off, int len)
     {
         uint c = 0xFFFFFFFFu;
         for (int i = off; i < off + len; i++) c = CrcTable[(c ^ d[i]) & 0xFF] ^ (c >> 8);
