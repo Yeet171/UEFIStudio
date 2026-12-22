@@ -677,8 +677,8 @@ static class UcodeSwap
             if (!File.Exists(romA)) throw new Usage($"--ucodeswap: {romA} not found");
             if (!File.Exists(fromB)) throw new Usage($"--from: {fromB} not found");
 
-            byte[] rom = File.ReadAllBytes(romA);
-            byte[] romB = File.ReadAllBytes(fromB);
+            byte[] rom = RomContainer.Load(romA);
+            byte[] romB = RomContainer.Load(fromB);
             Console.WriteLine($"== UcodeSwap: {Path.GetFileName(romA)} <- {Path.GetFileName(fromB)} ==");
 
             var res = Plan(rom, romB, force);

@@ -38,6 +38,17 @@ sealed class BlobDoc
     public readonly List<BlobEdit> Edits = new();
     public readonly string Desc;
 
+    // ROM write-back mapping (set at bind time by HiiEditorForm.BindCompanionMaps when
+    // the blob was carved out of an LZMA-decoded ROM section): SaveRom re-inserts Work
+    // into that section, so companion edits — menu retargets (AMITSE form ids),
+    // fingerprint bytes — reach the saved image instead of dying with the session.
+    // SecRomOff < 0 or !CanRomWrite => the section is not mappable (raw/non-LZMA
+    // section, or inner-file candidate with no two-level chain) and the edits stay
+    // blob-export-only, exactly like the pre-write-back behavior.
+    public int SecRomOff = -1;
+    public int DecOff;
+    public bool CanRomWrite;
+
     public BlobDoc(byte[] orig, string desc) { Orig = orig; Work = orig; Desc = desc; }
 
     public bool Apply(int off, byte[] nb, string desc)

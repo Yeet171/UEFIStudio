@@ -184,7 +184,7 @@ sealed class UcodeSwapForm : Form
         {
             // Plan clones its inputs internally - the editor's pristine _rom is safe
             // to hand over, and re-planning after a Force toggle is always vs pristine.
-            var res = await Task.Run(() => UcodeSwap.Plan(_targetRom, File.ReadAllBytes(_srcPath), _forceChk.Checked));
+            var res = await Task.Run(() => UcodeSwap.Plan(_targetRom, RomContainer.Load(_srcPath), _forceChk.Checked));
             _result = res;
             ShowResult(res);
         }

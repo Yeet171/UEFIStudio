@@ -49,7 +49,7 @@ static class ReproMode
             }
             if (romPath == null || off < 0 || text == null)
                 throw new Usage("--reproedit <rom> --off=<blobOff> --text=<newText> [--sec=0xOFF] [--cmp=<rom>] [--out=dir]");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             string stem = Path.GetFileName(romPath); // FULL name — version-suffixed extensions (.F4b/.170) must survive
             Console.WriteLine($"== ReproMode: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) ==");
 
@@ -142,7 +142,7 @@ static class ReproMode
             Console.WriteLine($"   repro md5 {Md5(rep.Rom)}");
             if (cmpPath != null)
             {
-                byte[] cmp = File.ReadAllBytes(cmpPath);
+                byte[] cmp = RomContainer.Load(cmpPath);
                 Console.WriteLine($"   cmp   md5 {Md5(cmp)}  ({Path.GetFileName(cmpPath)})");
                 if (cmp.Length != rep.Rom.Length) { Console.WriteLine("   LENGTH DIFFERS"); return 1; }
                 int count = 0, first = -1, last = -1;

@@ -59,7 +59,7 @@ static class RomSaveMode
             if (romPath == null) throw new Usage("--romsave <rom> [--sec=0xOFF] [--k=N] [--out=dir]");
             if (!File.Exists(romPath)) throw new Usage($"ROM file not found: {romPath}"); // a typo'd path must not surface as a generic exit-3 exception
             Directory.CreateDirectory(outDir); // --out=dir must not need to pre-exist (DirectoryNotFoundException otherwise)
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             string stem = Path.GetFileName(romPath); // FULL name — version-suffixed extensions (.F4b/.170) must survive
             Console.WriteLine($"== RomSaveMode: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) ==");
             // Engine banner: md5-identical engines are indistinguishable by output alone,

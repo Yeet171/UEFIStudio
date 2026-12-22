@@ -48,7 +48,7 @@ static class RenameMode
                 else if (args[i].StartsWith("--showstr=", StringComparison.OrdinalIgnoreCase)) showStrs.Add(args[i][10..]);
             }
             if (romPath == null) throw new Usage("--rename <rom> [--sec=0xOFF] [--k=N] [--out=dir] [--pkginfo] [--showstr=<sub>]");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             string stem = Path.GetFileName(romPath); // FULL name — version-suffixed extensions (.F4b/.170) must survive
             Console.WriteLine($"== RenameMode: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) ==");
 

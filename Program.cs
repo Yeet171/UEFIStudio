@@ -110,6 +110,16 @@ static class Program
             Environment.Exit(ReproMode.Run(args));
         }
 
+        if (args.Length > 0 && args[0] == "--retarget")
+        {
+            Environment.Exit(RetargetMode.Run(args));
+        }
+
+        if (args.Length > 0 && args[0] == "--caps")
+        {
+            Environment.Exit(CapsMode.Run(args));
+        }
+
         if (args.Length > 0 && args[0] == "--patchrom")
         {
             Environment.Exit(PatchRomMode.Run(args));
@@ -179,7 +189,7 @@ static class Program
                 { sec = Convert.ToInt32(a.Substring(6), 16); secGiven = true; }
 
             if (!File.Exists(romPath)) throw new Usage($"ROM file not found: {romPath}");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
 
             byte[] dec;
             if (!secGiven && (sec + 4 > rom.Length || rom[sec + 3] != 2))
@@ -281,7 +291,7 @@ static class Program
             string? refPath = args.Length > 2 && !args[2].StartsWith("--") ? args[2] : null;
 
             if (!File.Exists(romPath)) throw new Usage($"ROM file not found: {romPath}");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             var w = new FfWalker(rom);
             int[] known = { 0x1000000, 0x1070000, 0x19D0000, 0x1B10000, 0x1C70000,
                             0x1D30000, 0x1DA0000, 0x1E70000, 0x1E80000 };
@@ -411,7 +421,7 @@ static class Program
                 : throw new Usage("missing <rom>");
             string repPath = args.Length > 2 && !args[2].StartsWith("--") ? args[2]
                 : throw new Usage("missing <report>");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             var w = new FfWalker(rom);
             w.ScanImage(Array.Empty<int>());
 
@@ -852,7 +862,7 @@ static class Program
                 if (a.StartsWith("--sec=", StringComparison.OrdinalIgnoreCase))
                     secOff = (int)Convert.ToUInt32(a.Substring(6), 16);
             if (romPath == null || outPrefix == null) throw new Usage("--dumpdec <rom> <outPrefix> [--sec=0xOFF]");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             var w = new FfWalker(rom);
             w.ScanImage(Array.Empty<int>());
             FfSection? tsec = null; FfFile? tfile = null;
@@ -916,7 +926,7 @@ static class Program
         {
             string? romPath = args.Length > 1 && !args[1].StartsWith("--") ? args[1] : null;
             if (romPath == null) throw new Usage("--tianopack <rom>");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             Console.WriteLine($"== TianoPackMode: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) ==");
             var w = new FfWalker(rom);
             w.ScanImage(Array.Empty<int>());

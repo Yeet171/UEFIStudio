@@ -268,7 +268,7 @@ static class UcodeScan
             }
             if (romPath == null) throw new Usage("--ucodelist <rom> [--dumpdir=dir] [--hint]");
             if (!File.Exists(romPath)) throw new Usage($"--ucodelist: {romPath} not found");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             Console.WriteLine($"== UcodeList: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) ==");
 
             var so = Scan(rom);

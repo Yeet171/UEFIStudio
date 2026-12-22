@@ -20,7 +20,7 @@ static class GuiTreeMode
         {
             string romPath = args.Length > 1 && !args[1].StartsWith("--") ? args[1]
                 : throw new Usage("usage: --guitree <rom>");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             Console.WriteLine($"== GuiTree: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) ==");
             var w = new FfWalker(rom);
             var extra = w.ScanImage(Array.Empty<int>());

@@ -657,7 +657,7 @@ sealed partial class HiiEditorForm
         g.Rows.Clear();
         foreach (var me in _bmodel.Menu)
         {
-            int ri = g.Rows.Add(me.Name, $"0x{me.FormId:X4}", $"0x{me.EntryOff:X8}", "double-click FormId to change (LE 2 bytes)");
+            int ri = g.Rows.Add(me.Name, $"0x{me.FormId:X4}", $"0x{me.EntryOff:X8}", "double-click FormId (or right-click) to retarget — pick a form by id/title");
             g.Rows[ri].Tag = me;
         }
         _bGridBuilding = false;
@@ -667,7 +667,7 @@ sealed partial class HiiEditorForm
         BrowserUpdateDepPanel();
     }
 
-    void ShowFormCols() => ShowCols(("Name", 470), ("Type", 80), ("Access Lvl", 70), ("Failsafe", 65), ("Optimal", 65), ("Suppress If", 85), ("Info", 430));
+    void ShowFormCols() => ShowCols(("Name", 470), ("Type", 80), ("Access Lvl", 70), ("Failsafe", 65), ("Optimal", 65), ("Suppress If", 85), ("Range", 78), ("Info", 430));
 
     void BrowserShowForm(BForm fo)
     {
@@ -705,11 +705,15 @@ sealed partial class HiiEditorForm
             q.FpMatch >= 0 ? q.Failsafe.ToString("X2") : "—",
             q.FpMatch >= 0 ? q.Optimal.ToString("X2") : "—",
             SuppCellText(q),
+            RangeCellText(q),
             info);
         var qr = g.Rows[qi];
         qr.Tag = q;
         // hover the "Suppress If" cell to read WHAT each suppression is conditioned on
         if (q.Supps.Count > 0) qr.Cells[5].ToolTipText = SuppCellTip(q);
+        // hover the "Range" cell for step/units; double-click opens the caps editor
+        string rtip = RangeCellTip(q);
+        if (rtip.Length > 0) qr.Cells[6].ToolTipText = rtip;
         // kind color-coding on name+type makes the table scannable at a glance
         Color kc = q.Kind switch
         {
@@ -723,7 +727,7 @@ sealed partial class HiiEditorForm
         qr.Cells[1].Style.ForeColor = kc;
         foreach (var o in matchingOpts)
         {
-            int oi = g.Rows.Add("    ▸ " + o.Text, "", "", "", "", "", OptInfoText(o));
+            int oi = g.Rows.Add("    ▸ " + o.Text, "", "", "", "", "", "", OptInfoText(o));
             g.Rows[oi].Tag = o;
             g.Rows[oi].DefaultCellStyle.ForeColor = Ui.Dim; // option rows recede under their question
         }
@@ -819,7 +823,31 @@ sealed partial class HiiEditorForm
         if (q.VsName.Length > 0 || q.VarOff != 0) sb.Append($"{(sb.Length > 0 ? " · " : "")}VS {q.VsName} off 0x{q.VarOff:X4}");
         if (q.DefaultId is ushort di) sb.Append($"{(sb.Length > 0 ? " · " : "")}default id {di}");
         else if (q.DefaultVal is long dv) sb.Append($"{(sb.Length > 0 ? " · " : "")}default {dv}");
+        // Caps live in the dedicated "Range" column now (RangeCellText below) — they used to
+        // be appended here, where long Info strings (VS offset + default id + search-context
+        // prefix) pushed them past the visible cell width.
         return sb.ToString();
+    }
+
+    // The currently-effective cap, at a glance: Numeric min..max in RAW HII units (display
+    // scaling like mV->V is applied by the setup UI on top), String size bounds. Step and
+    // unit notes ride in the cell tooltip; double-clicking the cell opens the caps editor.
+    static string RangeCellText(BQ q)
+    {
+        if (q.Kind == BKind.Numeric && q.GrpSize > 0 && q.G0 is long g0)
+            return $"{g0}..{(q.G1 is long g1 ? g1.ToString() : "?")}";
+        if (q.Kind == BKind.String && (q.StrMin is not null || q.StrMax is not null))
+            return $"{q.StrMin?.ToString() ?? "?"}..{q.StrMax?.ToString() ?? "?"}";
+        return "";
+    }
+
+    static string RangeCellTip(BQ q)
+    {
+        if (q.Kind == BKind.Numeric && q.GrpSize > 0 && q.G0 is long g0)
+            return $"range {g0}..{(q.G1 is long g1 ? g1.ToString() : "?")} step {(q.G2 is long g2 ? g2.ToString() : "?")} — raw HII units (the setup UI applies display scaling on top). Double-click to edit.";
+        if (q.Kind == BKind.String && (q.StrMin is not null || q.StrMax is not null))
+            return $"string size bounds {q.StrMin?.ToString() ?? "?"}..{q.StrMax?.ToString() ?? "?"}. Double-click to edit.";
+        return "";
     }
 
     static string OptInfoText(BOpt o)
@@ -861,7 +889,7 @@ sealed partial class HiiEditorForm
             case BQ q:
                 switch (e.ColumnIndex)
                 {
-                    case 0: case 1: case 6:
+                    case 0: case 1: case 6: case 7: // name/type/Range/Info -> Ref jump or caps+field menu
                         if (q.Kind == BKind.Ref && q.Fid is int tf) BrowserJumpToForm((ushort)tf);
                         else BrowserQuestionMenu(q, pt);
                         break;
@@ -917,8 +945,23 @@ sealed partial class HiiEditorForm
         var spec = new EditSpec { Off = dataOff, Size = size, Field = $"{Trunc(q.Name, 30)} · {fieldName}", Kind = kind, Note = $"IFR+0x{dataOff:X8}" };
         byte[] cur = HexU.Slice(_work, dataOff, size);
         using var dlg = new EditDialog(spec, cur, Resolve);
-        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        DialogResult dr = dlg.ShowDialog(this);
+        if (dr != DialogResult.OK) return;
         ApplyEdit(dataOff, dlg.NewBytes, $"browser: {fieldName} of {Trunc(q.Name, 40)} = {HexU.ToHex(dlg.NewBytes)}");
+        // Mirror the caps fields into the cached model: BrowserShowForm re-renders rows from
+        // the BQ objects parsed at load, so without this the grid would keep showing the old
+        // range until the form is reopened (same mirror-fixup idea as the retarget feature).
+        // Header fields (QuestionId/QueryFlags/...) keep the pre-existing stale-until-reopen
+        // behavior.
+        if ((fieldName is "Minimum" or "Maximum" or "Step") && q.GrpSize is 1 or 2 or 4 or 8)
+        {
+            long nv = (long)HexU.Read(_work, dataOff, size);
+            if (fieldName == "Minimum") q.G0 = nv;
+            else if (fieldName == "Maximum") q.G1 = nv;
+            else q.G2 = nv;
+        }
+        else if (fieldName == "StrMinSize") q.StrMin = _work[dataOff];
+        else if (fieldName == "StrMaxSize") q.StrMax = _work[dataOff];
         BrowserRefreshGrid();
     }
 
@@ -933,23 +976,37 @@ sealed partial class HiiEditorForm
         if (q.Hsid != 0)
             menu.Items.Add($"Rename help…  (str id 0x{q.Hsid:X4})", null, (_, _) => RenameStringCore(q.Hsid, $"Rename help — {Trunc(q.Name, 44)}", q.Help));
         menu.Items.Add("-");
-        menu.Items.Add("QuestionId (u16)", null, (_, _) => EditQField(q, d + 0, 2, "QuestionId"));
+        // Header layout (pQuestion6/7, IfrParser.cs): psid@0 hsid@2 qid@4 vsid@6 vsin@8 qf@10 f@11.
+        menu.Items.Add("PromptStringId (u16)", null, (_, _) => EditQField(q, d + 0, 2, "PromptStringId"));
+        menu.Items.Add("HelpStringId (u16)", null, (_, _) => EditQField(q, d + 2, 2, "HelpStringId"));
+        menu.Items.Add("QuestionId (u16)", null, (_, _) => EditQField(q, d + 4, 2, "QuestionId"));
         menu.Items.Add("VarStoreId (u16)", null, (_, _) => EditQField(q, d + 6, 2, "VarStoreId"));
         menu.Items.Add("VarOffset (u16)", null, (_, _) => EditQField(q, d + 8, 2, "VarOffset"));
         menu.Items.Add("QuestionFlags (u8)", null, (_, _) => EditQField(q, d + 10, 1, "QuestionFlags"));
         if ((q.Kind is BKind.OneOf or BKind.Numeric or BKind.CheckBox))
             menu.Items.Add("QueryFlags (u8)", null, (_, _) => EditQField(q, d + 11, 1, "QueryFlags"));
+        if (q.Kind == BKind.String)
+        {
+            menu.Items.Add($"MinSize (u8) — currently {q.StrMin?.ToString() ?? "?"}", null, (_, _) => EditQField(q, d + 11, 1, "StrMinSize"));
+            menu.Items.Add($"MaxSize (u8) — currently {q.StrMax?.ToString() ?? "?"}", null, (_, _) => EditQField(q, d + 12, 1, "StrMaxSize"));
+        }
         if (q.Kind is BKind.Numeric or BKind.OneOf && q.GrpSize is 1 or 2 or 4 or 8)
         {
             menu.Items.Add("-");
-            menu.Items.Add($"Minimum (u{q.GrpSize * 8})", null, (_, _) => EditQField(q, d + 12, q.GrpSize, "Minimum"));
-            menu.Items.Add($"Maximum (u{q.GrpSize * 8})", null, (_, _) => EditQField(q, d + 12 + q.GrpSize, q.GrpSize, "Maximum"));
-            menu.Items.Add($"Step/Poll (u{q.GrpSize * 8})", null, (_, _) => EditQField(q, d + 12 + 2 * q.GrpSize, q.GrpSize, "Step"));
+            // MinMaxStep triple (ifrextractor MinMaxStepData8/16/32/64) — current values in the
+            // menu text so the cap is readable without opening the dialog.
+            menu.Items.Add($"Minimum (u{q.GrpSize * 8}) — currently {q.G0?.ToString() ?? "?"}", null, (_, _) => EditQField(q, d + 12, q.GrpSize, "Minimum"));
+            menu.Items.Add($"Maximum (u{q.GrpSize * 8}) — currently {q.G1?.ToString() ?? "?"}", null, (_, _) => EditQField(q, d + 12 + q.GrpSize, q.GrpSize, "Maximum"));
+            menu.Items.Add($"Step/Poll (u{q.GrpSize * 8}) — currently {q.G2?.ToString() ?? "?"}", null, (_, _) => EditQField(q, d + 12 + 2 * q.GrpSize, q.GrpSize, "Step"));
         }
-        if (q.Kind == BKind.Ref && q.Fid is int tf)
+        if (q.Kind == BKind.Ref)
         {
             menu.Items.Add("-");
-            menu.Items.Add($"Go to form 0x{tf & 0xFFFF:X4}", null, (_, _) => BrowserJumpToForm((ushort)tf));
+            if (q.Fid is int tf)
+                menu.Items.Add($"Go to form 0x{tf & 0xFFFF:X4}", null, (_, _) => BrowserJumpToForm((ushort)tf));
+            menu.Items.Add(q.Fid is int tf2
+                ? $"Set destination form…  (currently → 0x{tf2 & 0xFFFF:X4})"
+                : "Set destination form…  (no RefFid parsed)", null, (_, _) => EditRefTarget(q));
         }
         Ui.DarkBar(menu);
         menu.Items[0].ForeColor = Ui.Muted; // header row recedes
@@ -1050,21 +1107,122 @@ sealed partial class HiiEditorForm
             : $"Toggled {n} suppression(s) off (splicable only) — they will be unsuppressed at save via 29 02 splice.";
     }
 
-    void EditMenuFormId(MenuEntry me)
+    // ---------------------------------------------------------------- retarget ("change where menus actually take me")
+    //
+    // Two navigation layers, one picker (FormTargetDialog):
+    //   AMITSE menu entries — the u16 at MenuEntry.EntryOff is where the setup menu
+    //     walks to; retargeting rewrites it in _amitseDoc (Save ROM writes it back
+    //     when the AMITSE section is re-encodable).
+    //   IFR Ref questions (0x0F) — RefFid lives at Op.DataOff+11 in the blob; the
+    //     retarget goes through ApplyEdit (undoable, part of SaveBlob/SaveLog).
+    // Both keep the model mirrors in sync (me.FormId/Name, q.Fid, ReferencedIn R10b)
+    // so the grid, nav tree and jump-to-form all follow immediately.
+
+    void EditMenuFormId(MenuEntry me) => RetargetMenu(me);
+
+    void RetargetMenu(MenuEntry me)
     {
         if (_amitseDoc == null) { _statusLabel.Text = "No AMITSE blob bound — menu edits unavailable."; return; }
-        var spec = new EditSpec { Off = me.EntryOff, Size = 2, Field = $"Menu \"{Trunc(me.Name, 40)}\" FormId", Kind = "u16", Note = $"AMITSE+0x{me.EntryOff:X8}" };
-        byte[] cur = HexU.Slice(_amitseDoc.Work, me.EntryOff, 2);
-        using var dlg = new EditDialog(spec, cur, Resolve);
+        ushort cur = me.FormId;
+        var curName = _bmodel?.Forms.FirstOrDefault(x => x.Fid == cur)?.Name ?? "";
+        using var dlg = new FormTargetDialog($"Retarget menu — {Trunc(me.Name, 44)}", cur, curName, _bmodel?.Forms ?? (IReadOnlyList<BForm>)Array.Empty<BForm>());
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        if (_amitseDoc.Apply(me.EntryOff, dlg.NewBytes, $"browser: menu \"{Trunc(me.Name, 40)}\" formId -> 0x{dlg.NewBytes[0] | dlg.NewBytes[1] << 8:X4}"))
+        ushort nf = dlg.TargetFid;
+        if (_amitseDoc.Apply(me.EntryOff, HexU.Write(2, nf), $"browser: menu \"{Trunc(me.Name, 40)}\" formId 0x{cur:X4} -> 0x{nf:X4}"))
         {
-            ushort nf = (ushort)(dlg.NewBytes[0] | dlg.NewBytes[1] << 8);
-            var target = _bmodel?.Forms.FirstOrDefault(x => x.Fid == nf);
             me.FormId = nf;
-            _statusLabel.Text = $"AMITSE 0x{me.EntryOff:X8}: menu formId -> 0x{nf:X4}{(target != null ? $" ({Trunc(target.Name, 40)})" : " (no such form in IFR)")}";
+            var target = _bmodel?.Forms.FirstOrDefault(x => x.Fid == nf);
+            if (target != null) me.Name = target.Name;   // menu entries mirror their form's title
+            _statusLabel.Text = $"AMITSE 0x{me.EntryOff:X8}: menu formId 0x{cur:X4} -> 0x{nf:X4}{(target != null ? $" ({Trunc(target.Name, 40)})" : " (no such form in IFR)")}";
             BrowserRefreshGrid();
+            BrowserRefreshNav();
         }
+        else _statusLabel.Text = "No change";
+    }
+
+    void EditRefTarget(BQ q)
+    {
+        if (q.Op is not IfrOp op || !op.HasData || op.DataLen < 13 || op.DataOff + 13 > _work.Length)
+        { _statusLabel.Text = $"{Trunc(q.Name, 40)}: Ref op carries no RefFid field (short entry) — not editable."; return; }
+        int off = op.DataOff + 11;
+        ushort cur = q.Fid is int f ? (ushort)f : (ushort)HexU.Read(_work, off, 2);
+        var curName = _bmodel?.Forms.FirstOrDefault(x => x.Fid == cur)?.Name ?? "";
+        using var dlg = new FormTargetDialog($"Retarget \"{Trunc(q.Name, 44)}\" — destination form", cur, curName, _bmodel?.Forms ?? (IReadOnlyList<BForm>)Array.Empty<BForm>());
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        ushort nf = dlg.TargetFid;
+        byte[] nb = HexU.Write(2, nf);
+        if (_work.AsSpan(off, 2).SequenceEqual(nb)) { _statusLabel.Text = "No change"; return; }
+        ApplyEdit(off, nb, $"browser: ref \"{Trunc(q.Name, 40)}\" target 0x{cur:X4} -> 0x{nf:X4}");
+        // R10b mirror: move the source form in the ReferencedIn lists of old/new target.
+        if (_bmodel != null && q.Form != null)
+        {
+            ushort src = q.Form.Fid;
+            var oldT = _bmodel.Forms.FirstOrDefault(x => x.Fid == cur);
+            if (oldT != null) oldT.ReferencedIn.Remove(src);
+            var newT = _bmodel.Forms.FirstOrDefault(x => x.Fid == nf);
+            if (newT != null && !newT.ReferencedIn.Contains(src)) newT.ReferencedIn.Add(src);
+        }
+        q.Fid = nf;
+        var t2 = _bmodel?.Forms.FirstOrDefault(x => x.Fid == nf);
+        _statusLabel.Text = $"IFR 0x{off:X8}: ref target 0x{cur:X4} -> 0x{nf:X4}{(t2 != null ? $" ({Trunc(t2.Name, 40)})" : " (no such form in IFR)")}";
+        BrowserRefreshGrid();
+        BrowserRefreshNav();
+    }
+
+    // Undo awareness: byte-undo restores _work/_amitseDoc but NOT the model records that
+    // mirror them (q.Fid / me.FormId + ReferencedIn). Patch the mirrors from the undo'd
+    // Prev bytes so grid/nav never show a stale destination after Ctrl+Z. A full model
+    // rebuild would also fix this, but it would drop every suppression toggle too.
+    // Match guards keep it inert for unrelated edits: exact 2-byte prev, Ref questions
+    // only, offsets exactly DataOff+11 (IFR) or a menu EntryOff (AMITSE).
+    void FixupModelAfterUndo(int off, byte[] prev, bool inAmitse)
+    {
+        if (_bmodel == null || prev.Length != 2) return;
+        ushort pf = (ushort)(prev[0] | prev[1] << 8);
+        bool changed = false;
+        if (inAmitse && _amitseDoc != null)
+        {
+            foreach (var me in _bmodel.Menu)
+                if (me.EntryOff == off)
+                {
+                    me.FormId = pf;
+                    var t = _bmodel.Forms.FirstOrDefault(x => x.Fid == pf);
+                    if (t != null) me.Name = t.Name;
+                    changed = true;
+                }
+        }
+        if (!inAmitse)
+        {
+            foreach (var fo in _bmodel.Forms)
+                foreach (var q in fo.Questions)
+                    if (q.Kind == BKind.Ref && q.Op is IfrOp op && op.DataOff + 11 == off)
+                    {
+                        q.Fid = pf;
+                        changed = true;
+                    }
+            // Rebuild ReferencedIn from the corrected Refs — one honest pass beats
+            // patching both sides (the model is small; undo is rare).
+            foreach (var fo in _bmodel.Forms) fo.ReferencedIn.Clear();
+            foreach (var fo in _bmodel.Forms)
+                foreach (var q in fo.Questions)
+                    if (q.Kind == BKind.Ref && q.Fid is int tf && q.Form != null)
+                    {
+                        var t = _bmodel.Forms.FirstOrDefault(x => x.Fid == (ushort)tf);
+                        if (t != null && !t.ReferencedIn.Contains(q.Form.Fid)) t.ReferencedIn.Add(q.Form.Fid);
+                    }
+        }
+        if (changed) { BrowserRefreshGrid(); BrowserRefreshNav(); }
+    }
+
+    // Attach the bind-time ROM write-back mapping (TryOpen computed it on the companion
+    // candidates) to the docs LoadNew/ctor just created — SaveRom re-inserts edited
+    // companion blobs into their sections so menu retargets reach the flashed image.
+    public void BindCompanionMaps(HiiEditorForm.AutoCand? setup, HiiEditorForm.AutoCand? amitse)
+    {
+        if (setup != null && _setupDoc != null)
+        { _setupDoc.SecRomOff = setup.SecRomOff; _setupDoc.DecOff = setup.DecOff; _setupDoc.CanRomWrite = setup.CanWriteRom && setup.SecRomOff >= 0; }
+        if (amitse != null && _amitseDoc != null)
+        { _amitseDoc.SecRomOff = amitse.SecRomOff; _amitseDoc.DecOff = amitse.DecOff; _amitseDoc.CanRomWrite = amitse.CanWriteRom && amitse.SecRomOff >= 0; }
     }
 
     void BrowserJumpToForm(ushort fid)
@@ -1095,6 +1253,7 @@ sealed partial class HiiEditorForm
         if (_bMenuView)
         {
             if (tag is not MenuEntry me) return;
+            menu.Items.Add($"Set destination form…  (currently → 0x{me.FormId:X4})", null, (_, _) => RetargetMenu(me));
             var fo = _bmodel?.Forms.FirstOrDefault(x => x.Fid == me.FormId);
             if (fo != null)
             {
@@ -1108,8 +1267,12 @@ sealed partial class HiiEditorForm
             BForm? fo = tag switch { BQ q => q.Form, BOpt => _bCurForm, _ => null };
             if (fo != null)
                 menu.Items.Add($"Open in HII editor — {Trunc(fo.Name, 44)} (form 0x{fo.Fid:X4})", null, (_, _) => BrowserOpenInEditor(fo));
-            if (tag is BQ q2 && q2.Kind == BKind.Ref && q2.Fid is int tf)
-                menu.Items.Add($"Go to form 0x{tf & 0xFFFF:X4}", null, (_, _) => BrowserJumpToForm((ushort)tf));
+            if (tag is BQ q2 && q2.Kind == BKind.Ref)
+            {
+                if (q2.Fid is int tf)
+                    menu.Items.Add($"Go to form 0x{tf & 0xFFFF:X4}", null, (_, _) => BrowserJumpToForm((ushort)tf));
+                menu.Items.Add("Set destination form…", null, (_, _) => EditRefTarget(q2));
+            }
         }
         if (menu.Items.Count == 0) return;
         Ui.DarkBar(menu);
@@ -1137,6 +1300,7 @@ sealed partial class HiiEditorForm
                 break;
             case MenuEntry me:
             {
+                menu.Items.Add($"Set destination form…  (currently → 0x{me.FormId:X4})", null, (_, _) => RetargetMenu(me));
                 var fo = _bmodel?.Forms.FirstOrDefault(x => x.Fid == me.FormId);
                 if (fo != null)
                 {
@@ -1235,7 +1399,7 @@ sealed partial class HiiEditorForm
 
     // ---------------------------------------------------------------- auto-bind (ROM load -> editor view, zero clicks; the Form Browser is one Ctrl+B away)
 
-    sealed class AutoCand
+    public sealed class AutoCand
     {
         public byte[] Data = Array.Empty<byte>();
         public string FileGuid = "", SecGuid = "", Desc = "";
@@ -1246,6 +1410,9 @@ sealed partial class HiiEditorForm
         // ROM offset of the LZMA section this candidate was decoded from; -1 => raw
         // (non-decoded) candidate => whole-ROM save unavailable (RomWriter re-encodes LZMA).
         public int SecRomOff = -1;
+        // Section passed RomWriter.ReEncodable at bind time (TryOpen computes this for the
+        // companion candidates) => SaveRom may write the doc's edits back into SecRomOff.
+        public bool CanWriteRom;
     }
 
     public static class AutoBind
@@ -1265,6 +1432,11 @@ sealed partial class HiiEditorForm
             public string SetupDesc = "";
             public byte[]? Amitse;
             public string AmitseDesc = "";
+            // The AutoCand the companion blob was picked from — carries the write-back
+            // mapping (SecRomOff/DecOff) that Setup/Amitse alone drop. TryOpen turns these
+            // into HiiEditorForm.BindCompanionMaps so SaveRom can re-insert companion edits.
+            public AutoCand? SetupCand;
+            public AutoCand? AmitseCand;
             public int SecRomOff = -1;   // chosen candidate's LZMA section in the ROM; -1 => raw section
             public int DecOff;           // offset of Ifr inside that section's decoded content
             public int CandCount;        // section candidates collected
@@ -1325,12 +1497,13 @@ sealed partial class HiiEditorForm
             var ifrHits = new List<AutoCand>();
             byte[]? setup = null, amitse = null;
             string setupD = "", amitseD = "";
+            AutoCand? setupC = null, amitseC = null;
             foreach (var c in cands)
             {
                 if (!Guid8(c.FileGuid) && !Guid8(c.SecGuid)) continue;
                 if (c.FileGuid.StartsWith("899407D7", StringComparison.OrdinalIgnoreCase) || c.SecGuid.StartsWith("899407D7", StringComparison.OrdinalIgnoreCase)) ifrHits.Add(c);
-                else if (setup == null && (c.FileGuid.StartsWith("FE612B72", StringComparison.OrdinalIgnoreCase) || c.SecGuid.StartsWith("FE612B72", StringComparison.OrdinalIgnoreCase))) { setup = c.Data; setupD = c.Desc; }
-                else if (amitse == null && (c.FileGuid.StartsWith("B1DA0ADF", StringComparison.OrdinalIgnoreCase) || c.SecGuid.StartsWith("B1DA0ADF", StringComparison.OrdinalIgnoreCase))) { amitse = c.Data; amitseD = c.Desc; }
+                else if (setup == null && (c.FileGuid.StartsWith("FE612B72", StringComparison.OrdinalIgnoreCase) || c.SecGuid.StartsWith("FE612B72", StringComparison.OrdinalIgnoreCase))) { setup = c.Data; setupD = c.Desc; setupC = c; }
+                else if (amitse == null && (c.FileGuid.StartsWith("B1DA0ADF", StringComparison.OrdinalIgnoreCase) || c.SecGuid.StartsWith("B1DA0ADF", StringComparison.OrdinalIgnoreCase))) { amitse = c.Data; amitseD = c.Desc; amitseC = c; }
             }
             // Among multiple Setup-GUID candidates pick the one with the MOST form
             // packages ("whatever pattern indicates settings live there") — a lone GUID
@@ -1361,8 +1534,8 @@ sealed partial class HiiEditorForm
                     ? "FfWalker found no _FVH volumes to walk"
                     : $"no IFR bound: {res.CandCount} candidate(s), {res.GuidHitCount} Setup-GUID hit(s), " +
                       $"fallback (largest-40 >=64KB scan) found no blob with >4 form packages";
-                res.Setup = setup; res.SetupDesc = setupD;
-                res.Amitse = amitse; res.AmitseDesc = amitseD;
+                res.Setup = setup; res.SetupDesc = setupD; res.SetupCand = setupC;
+                res.Amitse = amitse; res.AmitseDesc = amitseD; res.AmitseCand = amitseC;
                 return res;
             }
             var strs = HiiScan.ScanStrings(ifr);
@@ -1370,14 +1543,14 @@ sealed partial class HiiEditorForm
             if (frms2.Count == 0)
             {
                 res.NoBind = $"best candidate bound ({ifrD}, {ifr.Length:N0} B) but HiiScan parsed 0 form packages";
-                res.Setup = setup; res.SetupDesc = setupD;
-                res.Amitse = amitse; res.AmitseDesc = amitseD;
+                res.Setup = setup; res.SetupDesc = setupD; res.SetupCand = setupC;
+                res.Amitse = amitse; res.AmitseDesc = amitseD; res.AmitseCand = amitseC;
                 return res;
             }
             res.Ifr = ifr; res.Desc = ifrD;
             res.Strs = strs; res.Frms = frms2;
-            res.Setup = setup; res.SetupDesc = setupD;
-            res.Amitse = amitse; res.AmitseDesc = amitseD;
+            res.Setup = setup; res.SetupDesc = setupD; res.SetupCand = setupC;
+            res.Amitse = amitse; res.AmitseDesc = amitseD; res.AmitseCand = amitseC;
             res.SecRomOff = ifrC!.SecRomOff;
             res.DecOff = ifrC.DecOff;
             return res;
@@ -1423,6 +1596,15 @@ sealed partial class HiiEditorForm
                             var loc = w.LocateSection(r.SecRomOff);
                             canRom = loc != null && RomWriter.ReEncodable(rom, loc.Value.Sec);
                         }
+                        // Companion write-back (setupdata/AMITSE): same re-encodability gate as
+                        // the IFR section, per companion candidate. Inner-file candidates carry
+                        // SecRomOff = -1 (no two-level chain) => they stay blob-export-only.
+                        foreach (var cc in new[] { r.SetupCand, r.AmitseCand })
+                            if (cc is { SecRomOff: >= 0 })
+                            {
+                                var loc2 = w.LocateSection(cc.SecRomOff);
+                                cc.CanWriteRom = loc2 != null && RomWriter.ReEncodable(rom, loc2.Value.Sec);
+                            }
                         byte[]? saveRom = canRom ? rom : null;
                         int saveSec = canRom ? r.SecRomOff : -1;
                         int saveDec = r.DecOff >= 0 ? r.DecOff : 0;
@@ -1441,6 +1623,9 @@ sealed partial class HiiEditorForm
                                 startBrowser: true, rom: saveRom, secOff: saveSec, decOff: saveDec, romName: romName);
                             f.Show(owner);
                         }
+                        // LoadNew/ctor create the BlobDocs; attach the write-back maps AFTER
+                        // (a ctor param would mean touching both signatures for two fields).
+                        f.BindCompanionMaps(r.SetupCand, r.AmitseCand);
                         onOpened?.Invoke(f);
                     }
                     catch (Exception ex)
@@ -1628,5 +1813,150 @@ sealed class SuppDetailDialog : Form
         ok.Click += (_, _) => { DialogResult = DialogResult.OK; Close(); };
         box.SelectionStart = 0;
         box.Focus();
+    }
+}
+
+// Destination picker for retargets ("change where menus actually take me"). Lists every
+// form of the browser model (id + resolved title + question count + inbound-ref count)
+// with a live filter, and a raw-hex-id fallback for destinations outside the model
+// (nested/foreign formsets). The current destination is preselected. OK precedence:
+// the raw-id box (when it parses as 1-2 hex bytes) beats the selected grid row.
+sealed class FormTargetDialog : Form
+{
+    public ushort TargetFid { get; private set; }
+    public string TargetName { get; private set; } = "";
+
+    readonly DataGridView _g;
+    readonly TextBox _raw;
+    readonly Label _warn;
+    readonly List<BForm> _forms;
+    readonly ushort _current;
+
+    public FormTargetDialog(string title, ushort current, string currentName, IReadOnlyList<BForm> forms)
+    {
+        _forms = forms.ToList();
+        _current = current;
+        Text = title;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MinimizeBox = false;
+        MaximizeBox = true;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(720, 480);
+        MinimumSize = new Size(540, 320);
+        Ui.DarkForm(this);
+
+        var info = new Label
+        {
+            Left = 16, Top = 12, Width = 688, Height = 20, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            ForeColor = Ui.Muted,
+            Text = $"Current destination: 0x{current:X4}" + (currentName.Length > 0 ? $" · {HiiEditorForm.Trunc(currentName, 60)}" : "  (not in model)"),
+        };
+        Controls.Add(info);
+
+        var lblFilter = new Label { Left = 16, Top = 40, Width = 56, Height = 20, ForeColor = Ui.Dim, Text = "Filter:" };
+        Controls.Add(lblFilter);
+        var box = new TextBox { Left = 76, Top = 37, Width = 628, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+        Ui.DarkText(box);
+        box.BorderStyle = BorderStyle.None; // WrapFrame draws the palette-colored edge
+        var fbox = Ui.WrapFrame(box);
+        fbox.SetBounds(75, 36, 630, 27);
+        fbox.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        Controls.Add(fbox);
+
+        _g = new DataGridView
+        {
+            Left = 16, Top = 70, Width = 688, Height = 318,
+            Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+            ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+            RowHeadersVisible = false,
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+            AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None,
+            MultiSelect = false,
+        };
+        Ui.DarkGrid(_g);
+        _g.Columns.Add("fid", "FormId"); _g.Columns.Add("title", "Title");
+        _g.Columns.Add("qs", "Questions"); _g.Columns.Add("refs", "RefBy");
+        _g.Columns[0].Width = 90;
+        _g.Columns[1].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+        _g.Columns[2].Width = 90; _g.Columns[3].Width = 70;
+        _g.Columns[0].DefaultCellStyle.Font = Ui.NameFont;
+        _g.CellDoubleClick += (_, e) => { if (e.RowIndex >= 0 && _g.Rows[e.RowIndex].Tag is BForm) Commit(); };
+        Controls.Add(_g);
+
+        _warn = new Label { Left = 16, Top = 392, Width = 688, Height = 20, ForeColor = Ui.Accent2, Text = "" };
+        Controls.Add(_warn);
+
+        var lblRaw = new Label { Left = 16, Top = 420, Width = 190, Height = 20, Anchor = AnchorStyles.Bottom | AnchorStyles.Left, ForeColor = Ui.Dim, Text = "Raw form id (hex):" };
+        Controls.Add(lblRaw);
+        _raw = new TextBox { Left = 210, Top = 417, Width = 120, Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
+        Ui.DarkText(_raw);
+        _raw.BorderStyle = BorderStyle.None;
+        var fraw = Ui.WrapFrame(_raw);
+        fraw.SetBounds(209, 416, 122, 27);
+        fraw.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+        Controls.Add(fraw);
+        var hint = new Label { Left = 344, Top = 420, Width = 360, Height = 20, Anchor = AnchorStyles.Bottom | AnchorStyles.Left, ForeColor = Ui.Dim, Text = "e.g. 3A12 or 0x3A12 — for ids not in the list (overrides it)" };
+        Controls.Add(hint);
+
+        var ok = new Button { Text = "Retarget", Left = 514, Top = 446, Width = 90, Height = 30, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+        var cancel = new Button { Text = "Cancel", Left = 614, Top = 446, Width = 90, Height = 30, Anchor = AnchorStyles.Bottom | AnchorStyles.Right, DialogResult = DialogResult.Cancel };
+        ok.DarkButton(primary: true);
+        cancel.DarkButton();
+        Controls.Add(ok);
+        Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+
+        box.TextChanged += (_, _) => Rebuild();
+        ok.Click += (_, _) => Commit();
+
+        void Rebuild()
+        {
+            string f = box.Text.Trim();
+            _g.SuspendLayout();
+            _g.Rows.Clear();
+            foreach (var fo in _forms)
+            {
+                if (f.Length > 0 &&
+                    !fo.Name.Contains(f, StringComparison.OrdinalIgnoreCase) &&
+                    !fo.Fid.ToString("X4").Contains(f, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                int ri = _g.Rows.Add($"0x{fo.Fid:X4}", fo.Name, fo.Questions.Count.ToString("N0"), fo.ReferencedIn.Count.ToString());
+                _g.Rows[ri].Tag = fo;
+            }
+            _g.ResumeLayout();
+            // Preselect the current destination; with an empty filter and exactly one
+            // match, select that (Enter commits it straight away).
+            DataGridViewRow? sel = null;
+            foreach (DataGridViewRow r in _g.Rows)
+                if (r.Tag is BForm fo && fo.Fid == _current) { sel = r; break; }
+            if (sel == null && _g.Rows.Count == 1) sel = _g.Rows[0];
+            if (sel != null) { sel.Selected = true; _g.FirstDisplayedScrollingRowIndex = Math.Max(0, sel.Index - 3); }
+        }
+
+        void Commit()
+        {
+            string raw = _raw.Text.Trim();
+            if (raw.Length > 0)
+            {
+                if (!HexU.TryParseHex(raw, out var rb) || rb.Length == 0 || rb.Length > 2)
+                { _warn.Text = $"\"{raw}\" is not 1-2 bytes of hex — fix the raw id or pick a row."; return; }
+                // TryParseHex yields STRING-order bytes ("271C" -> [0x27,0x1C]), so the
+                // typed value reads big-endian -- NOT the LE storage layout.
+                ushort v = rb.Length == 1 ? rb[0] : (ushort)((rb[0] << 8) | rb[1]);
+                TargetFid = v;
+                TargetName = _forms.FirstOrDefault(x => x.Fid == v)?.Name ?? "";
+            }
+            else if (_g.SelectedRows.Count > 0 && _g.SelectedRows[0].Tag is BForm fo2)
+            {
+                TargetFid = fo2.Fid;
+                TargetName = fo2.Name;
+            }
+            else { _warn.Text = "Pick a form row, or type a raw id."; return; }
+            DialogResult = DialogResult.OK;
+        }
+
+        Rebuild();
+        _raw.Focus();
     }
 }

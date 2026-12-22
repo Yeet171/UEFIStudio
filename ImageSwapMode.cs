@@ -57,7 +57,7 @@ static class ImageSwapMode
                 throw new Usage(listMode
                     ? "--imglist <rom> [--sec=0xOFF] [--dumpdir=dir]"
                     : "--imgswap <rom> (--slot=N --file=img)... [--out=rom] [--sec=0xOFF] [--allowjpeg]");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             Console.WriteLine($"== {(listMode ? "ImgList" : "ImgSwap")}Mode: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) ==");
 
             var w0 = new FfWalker(rom);

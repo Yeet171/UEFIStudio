@@ -21,7 +21,7 @@ sealed class EditSpec
     public int Off;
     public int Size;
     public string Field = "";
-    public string Kind = "hex"; // u8/u16/u32/u64/flags/bool/strid/hex/jump
+    public string Kind = "hex"; // u8/u16/u32/u64/flags/bool/strid/hex/jump/retarget
     public string Note = "";
     public ushort Arg; // jump-target form id
 }
@@ -893,6 +893,7 @@ sealed partial class HiiEditorForm : Form
             case "bool": return cur[0] != 0 ? "true" : "false";
             case "strid": return ((ushort)HexU.Read(cur, 0, 2)).ToString();
             case "flags": return $"0x{cur[0]:X2} ({cur[0]})";
+            case "retarget": return cur.Length >= 2 ? $"0x{((ushort)HexU.Read(cur, 0, 2)):X4}" : HexU.ToHex(cur);
             default:
             {
                 int n = Math.Min(cur.Length, 24);
@@ -982,9 +983,11 @@ sealed partial class HiiEditorForm : Form
                     {
                         int gs = f.GrpSize;
                         string gk = gs == 1 ? "u8" : gs == 2 ? "u16" : gs == 4 ? "u32" : "u64";
-                        AddField(lv, "CondGroup[0]", d + 12, gs, gk, "question id of first choice");
-                        if (f.G1 != null) AddField(lv, "CondGroup[1]", d + 12 + gs, gs, gk, "question id of second choice");
-                        if (f.G2 != null) AddField(lv, "CondGroup[2]", d + 12 + 2 * gs, gs, gk, "question id of third choice");
+                        // The 3-value group is the MinMaxStep triple for BOTH 0x05 and 0x07
+                        // (ifrextractor Rust: MinMaxStepData8/16/32/64, rendered "Size/Min/Max/Step").
+                        AddField(lv, "Min", d + 12, gs, gk, "range low (MinMaxStep[0])");
+                        if (f.G1 != null) AddField(lv, "Max", d + 12 + gs, gs, gk, "range high (MinMaxStep[1])");
+                        if (f.G2 != null) AddField(lv, "Step", d + 12 + 2 * gs, gs, gk, "increment (MinMaxStep[2])");
                     }
                     break;
                 case 0x08:
@@ -1025,7 +1028,7 @@ sealed partial class HiiEditorForm : Form
                     AddQuestionPrefix(lv, d, f);
                     if (f.RefFid is ushort fid)
                     {
-                        AddField(lv, "RefFormId", d + 11, 2, "u16", "target form");
+                        AddField(lv, "RefFormId", d + 11, 2, "retarget", "target form — double-click to retarget (pick by id/title)");
                         int ji = lv.Rows.Add("Go to form", $"Form 0x{fid:X4}", "", "", "double-click to jump");
                         lv.Rows[ji].DefaultCellStyle.ForeColor = Ui.Accent;
                         lv.Rows[ji].Tag = new EditSpec { Off = d + 11, Size = 2, Field = "RefFormId", Kind = "jump", Arg = fid, Note = "target form" };
@@ -1102,6 +1105,11 @@ sealed partial class HiiEditorForm : Form
             if (_curOp != null) GotoForm(_curOp, spec.Arg);
             return;
         }
+        if (spec.Kind == "retarget")
+        {
+            RetargetRefField(spec);
+            return;
+        }
         if (spec.Off < 0 || spec.Size <= 0 || spec.Off + spec.Size > _work.Length) return;
         byte[] cur = HexU.Slice(_work, spec.Off, spec.Size);
         using var dlg = new EditDialog(spec, cur, Resolve);
@@ -1109,6 +1117,52 @@ sealed partial class HiiEditorForm : Form
         string oldHex = HexU.ToHex(cur), newHex = HexU.ToHex(dlg.NewBytes);
         if (oldHex == newHex) { _statusLabel.Text = "No change"; return; }
         ApplyEdit(spec.Off, dlg.NewBytes, $"{spec.Field}: {oldHex} -> {newHex}");
+    }
+
+    // The RefFormId field row opens the destination picker (id + title list, raw-id
+    // fallback). With no browser model loaded (or an empty one) it falls back to the
+    // plain u16 dialog — the row stays editable in editor-only mode. When the model IS
+    // loaded, the ref mirror (q.Fid + ReferencedIn) is kept in sync like EditRefTarget.
+    void RetargetRefField(EditSpec spec)
+    {
+        if (spec.Off < 0 || spec.Size != 2 || spec.Off + 2 > _work.Length) return;
+        byte[] cur = HexU.Slice(_work, spec.Off, 2);
+        ushort cf = (ushort)HexU.Read(cur, 0, 2);
+        var forms = _bmodel?.Forms;
+        if (forms == null || forms.Count == 0)
+        {
+            var u16 = new EditSpec { Off = spec.Off, Size = 2, Field = spec.Field, Kind = "u16", Note = spec.Note };
+            using var dlg0 = new EditDialog(u16, cur, Resolve);
+            if (dlg0.ShowDialog(this) != DialogResult.OK) return;
+            string oHex = HexU.ToHex(cur), nHex = HexU.ToHex(dlg0.NewBytes);
+            if (oHex == nHex) { _statusLabel.Text = "No change"; return; }
+            ApplyEdit(spec.Off, dlg0.NewBytes, $"{spec.Field}: {oHex} -> {nHex}");
+            return;
+        }
+        string curName = forms.FirstOrDefault(x => x.Fid == cf)?.Name ?? "";
+        using var dlg = new FormTargetDialog($"Retarget {spec.Field} — destination form", cf, curName, forms);
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        ushort nf = dlg.TargetFid;
+        byte[] nb = HexU.Write(2, nf);
+        string oldHex = HexU.ToHex(cur), newHex = HexU.ToHex(nb);
+        if (oldHex == newHex) { _statusLabel.Text = "No change"; return; }
+        ApplyEdit(spec.Off, nb, $"{spec.Field}: {oldHex} -> {newHex}");
+        if (_bmodel != null && _curOp != null)
+            foreach (var fo in _bmodel.Forms)
+                foreach (var q in fo.Questions)
+                    if (q.Kind == BKind.Ref && q.Op is IfrOp op && op.DataOff + 11 == spec.Off)
+                    {
+                        q.Fid = nf;
+                        if (q.Form != null)
+                        {
+                            var oldT = _bmodel.Forms.FirstOrDefault(x => x.Fid == cf);
+                            if (oldT != null) oldT.ReferencedIn.Remove(q.Form.Fid);
+                            var newT = _bmodel.Forms.FirstOrDefault(x => x.Fid == nf);
+                            if (newT != null && !newT.ReferencedIn.Contains(q.Form.Fid)) newT.ReferencedIn.Add(q.Form.Fid);
+                        }
+                        break;
+                    }
+        _statusLabel.Text = $"IFR 0x{spec.Off:X8}: ref target 0x{cf:X4} -> 0x{nf:X4}{(dlg.TargetName.Length > 0 ? $" ({Trunc(dlg.TargetName, 40)})" : "")}";
     }
 
     void ApplyEdit(int off, byte[] nb, string desc)
@@ -1139,7 +1193,8 @@ sealed partial class HiiEditorForm : Form
             // fall through to bound companion docs (setupdata / AMITSE) if the IFR blob has nothing pending
             if (_amitseDoc is { Edits.Count: > 0 } am && (_setupDoc == null || _setupDoc.Edits.Count == 0))
             {
-                if (am.Undo()) { _statusLabel.Text = $"Undid last AMITSE edit ({am.Edits.Count} remaining)"; BrowserRefreshGrid(); return; }
+                var ae = am.Edits[am.Edits.Count - 1]; // capture before Undo pops it — the model mirror fixup needs off/prev
+                if (am.Undo()) { _statusLabel.Text = $"Undid last AMITSE edit ({am.Edits.Count} remaining)"; FixupModelAfterUndo(ae.Off, ae.Prev, inAmitse: true); BrowserRefreshGrid(); return; }
             }
             if (_setupDoc is { Edits.Count: > 0 } sd && (_amitseDoc == null || _amitseDoc.Edits.Count == 0))
             {
@@ -1154,6 +1209,7 @@ sealed partial class HiiEditorForm : Form
         UpdateStatus();
         RefreshAffected(e.Off, e.Prev.Length);
         ResyncStrings(e.Off, e.Prev.Length); // re-derives string maps/names if the edit touched a string package
+        FixupModelAfterUndo(e.Off, e.Prev, inAmitse: false); // ref/menu retarget mirrors follow the bytes back
         _statusLabel.Text = $"Undid last edit ({_edits.Count} remaining)";
     }
 
@@ -1186,14 +1242,18 @@ sealed partial class HiiEditorForm : Form
         int secImg = 0; foreach (var kv in _imgSecWork) secImg += kv.Value.Patches.Count;
         if (_imgPatches.Count > 0) note += $"; {_imgPatches.Count} image edit(s) NOT included (ROM save only)";
         if (secImg > 0) note += $"; {secImg} off-target image edit(s) NOT included (ROM save only)";
+        int csd = _setupDoc?.Edits.Count ?? 0, cam = _amitseDoc?.Edits.Count ?? 0;
+        if (csd + cam > 0) note += $"; {csd} setupdata + {cam} AMITSE edit(s) NOT in this blob (separate sections — Ctrl+R writes them back into the ROM, or use Save setupdata…/Save AMITSE…)";
         File.WriteAllBytes(dlg.FileName, outBytes);
         _statusLabel.Text = $"Saved {outBytes.Length:N0} bytes → {dlg.FileName} ({note}; re-insert via UEFITool)";
     }
 
     // Whole-ROM save: places _work (with browser splices derived from _bmodel) back at
-    // _decOff inside the decoded section, re-encodes LZMA, rebuilds the outer FV body.
-    // Companion docs (SetupData/AMITSE) are NOT part of the ROM image slice here, so
-    // their edits are excluded — same split as SaveBlob's "re-insert via UEFITool" note.
+    // _decOff inside the decoded section, re-encodes LZMA, rebuilds the outer FV body,
+    // then writes the companion docs (SetupData/AMITSE) back into their own sections
+    // when those were re-encodable at bind time (menu retargets / fingerprint edits —
+    // the BlobDoc write-back mapping TryOpen attached). Unmappable companion sections
+    // (raw / inner-file candidates) stay blob-export-only, as noted in the status line.
     void SaveRom()
     {
         if (_rom == null || _secOff < 0)
@@ -1221,15 +1281,11 @@ sealed partial class HiiEditorForm : Form
             if (dup >= 0) evs[dup] = ev; else evs.Add(ev);
         }
         evs.Sort((a, b) => a.Off.CompareTo(b.Off));
-        int sdEdits = _setupDoc?.Edits.Count ?? 0, amEdits = _amitseDoc?.Edits.Count ?? 0;
-        string companion = (sdEdits + amEdits) > 0
-            ? $" | {sdEdits} setupdata + {amEdits} AMITSE edit(s) NOT included (blob export covers those)"
-            : "";
         _statusLabel.Text = $"Rebuilding ROM (walk + re-encode, a few seconds)…";
         UseWaitCursor = true;
         Application.DoEvents(); // flush the status text before the blocking rebuild
         RomWriter.Report rep;
-        string ucodeNote = "";
+        string ucodeNote = "", companion = "";
         // Microcode RAW ops are pre-baked into _ucodeBase (offset-neutral in-place
         // splices over the pristine _rom) - they never disturb the bound section's
         // bytes (raw hits sit outside every decoded payload), so the main Rebuild
@@ -1238,6 +1294,36 @@ sealed partial class HiiEditorForm : Form
         try
         {
             rep = RomWriter.Rebuild(baseRom, _secOff, _work, _decOff, evs, _imgPatches.Count > 0 ? _imgPatches : null);
+            // Companion docs (SetupData/AMITSE): the bind-time write-back mapping
+            // (BlobDoc.SecRomOff/DecOff/CanRomWrite, attached by TryOpen) lets these
+            // same-size patches go back into their OWN sections — menu retargets
+            // (AMITSE form ids) and fingerprint edits then reach the flashed image
+            // instead of dying with the session. Sequential Rebuilds compose; gap
+            // mode keeps section sizes, so the offsets the image/logo loops use
+            // stay valid (same sequencing caveat as those loops — a companion doc
+            // never grows, only the main section can shift later bytes). Sections
+            // that were not re-encodable at bind time (raw / inner-file candidates)
+            // stay blob-export-only; each companion fails independently.
+            int compIn = 0, compSkip = 0;
+            foreach (var doc in new[] { _setupDoc, _amitseDoc })
+            {
+                if (doc == null || doc.Edits.Count == 0) continue;
+                if (!doc.CanRomWrite || doc.SecRomOff < 0) { compSkip += doc.Edits.Count; continue; }
+                try
+                {
+                    rep = RomWriter.Rebuild(rep.Rom, doc.SecRomOff, doc.Work, doc.DecOff, new List<SpliceEvent>());
+                    foreach (var w in rep.Warnings) Console.WriteLine("romsave warn: " + w);
+                    compIn += doc.Edits.Count;
+                }
+                catch (Exception ex)
+                {
+                    compSkip += doc.Edits.Count;
+                    Console.WriteLine($"romsave companion skip ({doc.Desc}): {ex.Message}");
+                }
+            }
+            if (compIn + compSkip > 0)
+                companion = $" | companion docs: {compIn} edit(s) written back" +
+                    (compSkip > 0 ? $", {compSkip} skipped (section not re-encodable / rebuild failed)" : "");
             // ROM-wide off-target image work: per-owning-section Rebuilds over the
             // already-rebuilt ROM. Each entry carries that section's PRISTINE decoded
             // blob (GallerySwap commits regions in place, so clearing a swap must
@@ -1498,9 +1584,11 @@ sealed partial class HiiEditorForm : Form
             foreach (var l in _ucodeLines) sb.AppendLine(l);
             sb.AppendLine();
         }
-        sb.AppendLine("To apply: re-insert the edited blobs into the ROM (IFR section body always; the setupdata");
-        sb.AppendLine("and AMITSE sections too if they were modified), then rebuild/re-flash. LZMA-compressed");
-        sb.AppendLine("sections are re-compressed on ROM save when sizes change (this tool now encodes LZMA).");
+        sb.AppendLine("To apply: Save ROM (Ctrl+R) rebuilds the whole image — the IFR section body always, and the");
+        sb.AppendLine("setupdata/AMITSE sections too when they were re-encodable at load (menu retargets and");
+        sb.AppendLine("fingerprint edits are written back automatically; otherwise re-insert those blobs by hand).");
+        sb.AppendLine("Then re-flash. LZMA-compressed sections are re-compressed on ROM save when sizes change");
+        sb.AppendLine("(this tool now encodes LZMA).");
         File.WriteAllText(dlg.FileName, sb.ToString());
         _statusLabel.Text = $"Changelog ({total} edit(s)) saved → {dlg.FileName}";
     }
@@ -1753,7 +1841,11 @@ sealed class EditDialog : Form
                 fn.SetBounds(15, 69, 222, 25);
                 Controls.Add(fn);
                 Controls.Add(hexLbl);
-                ok.Click += (s2, e2) => { NewBytes = HexU.Write(spec.Size, (ulong)n.Value); ok.DialogResult = DialogResult.OK; };
+                ok.Click += (s2, e2) =>
+                {
+                    NewBytes = HexU.Write(spec.Size, (ulong)n.Value);
+                    ok.DialogResult = DialogResult.OK;
+                };
                 break;
             }
             case "flags":

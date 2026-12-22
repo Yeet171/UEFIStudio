@@ -28,7 +28,7 @@ static class PatchRomMode
             }
             if (romPath == null || blobPath == null)
                 throw new Usage("--patchrom <rom> --blob=<blobBin> [--sec=0xOFF] [--out=<rom>]");
-            byte[] rom = File.ReadAllBytes(romPath);
+            byte[] rom = RomContainer.Load(romPath);
             byte[] patch = File.ReadAllBytes(blobPath);
             Console.WriteLine($"== PatchRomMode: {Path.GetFileName(romPath)} ({rom.Length:N0} bytes) + {Path.GetFileName(blobPath)} ({patch.Length:N0} bytes) ==");
 

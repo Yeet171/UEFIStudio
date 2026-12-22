@@ -162,12 +162,14 @@ public sealed class MainForm : Form
         {
             try
             {
-                byte[] rom = File.ReadAllBytes(p);
+                byte[] raw = File.ReadAllBytes(p);
+                int pre = RomContainer.DetectPrefix(raw);   // ASRock-style container: work on the chip image
+                byte[] rom = pre > 0 ? raw[RomContainer.PrefixLen..] : raw;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var w = new FfWalker(rom);
                 var extra = w.ScanImage(Array.Empty<int>()); // generic scan: every validated _FVH site
                 sw.Stop();
-                BeginInvoke(() => Loaded(p, rom, w, extra.Count, sw.ElapsedMilliseconds));
+                BeginInvoke(() => Loaded(p, rom, w, extra.Count, sw.ElapsedMilliseconds, pre));
             }
             catch (Exception ex)
             {
@@ -176,7 +178,7 @@ public sealed class MainForm : Form
         });
     }
 
-    void Loaded(string path, byte[] rom, FfWalker w, int extraCount, long ms)
+    void Loaded(string path, byte[] rom, FfWalker w, int extraCount, long ms, int pre = 0)
     {
         _rom = rom; _romPath = path;
         DialogDir.RomDir = Path.GetDirectoryName(path) ?? "";
@@ -188,7 +190,8 @@ public sealed class MainForm : Form
         _tree.EndUpdate();
         _statusLabel.Text = $"{Path.GetFileName(path)}: {rom.Length:N0} bytes — {w.Vols.Count} volumes " +
             $"({extraCount} extra), {w.CountFiles()} files, {w.CountSections()} sections, " +
-            $"{w.CountLzma()} LZMA decoded, walked in {ms} ms";
+            $"{w.CountLzma()} LZMA decoded, walked in {ms} ms" +
+            (pre > 0 ? $" — container: 0x{pre:X}-byte prefix stripped, saves are chip-exact" : "");
         _openItem.Enabled = true;
         if (_tree.Nodes.Count > 0) _tree.Nodes[0].Expand();
         // A ROM load auto-opens the editor — let it take over: hide the tree window

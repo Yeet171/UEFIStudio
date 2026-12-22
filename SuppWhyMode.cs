@@ -31,7 +31,7 @@ static class SuppWhyMode
             bool verbose = args.Any(a => a == "--verbose");
             if (path == null) throw new Usage("--suppwhy <ifrblob|rom> [--verbose]");
             if (!File.Exists(path)) throw new Usage($"file not found: {path}");
-            byte[] input = File.ReadAllBytes(path);
+            byte[] input = RomContainer.Load(path);
             Console.WriteLine($"== SuppWhy: {Path.GetFileName(path)} ({input.Length:N0} bytes) ==");
 
             byte[] blob;
