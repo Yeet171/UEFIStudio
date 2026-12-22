@@ -6,6 +6,14 @@ images, transplant CPU microcode - then rebuild the ROM with the
 factory's exact compression. C# / WinForms (.NET 10), dark mode, plus a
 headless CLI for everything the GUI does.
 
+> **Flash at your own risk.** UEFI Studio rewrites your BIOS image; a
+> bad write can leave the board unbootable, and recovery depends on what
+> the board offers (BIOS Flashback, dual BIOS, or a hardware programmer).
+> The validation suite checks the ROM bytes the tool parses and rebuilds
+> - it cannot check the physical flash itself. The only boards I have
+> actually flashed and boot-validated so far: ASRock Z97 Extreme4,
+> ASRock Z890 Taichi OCF, ASUS ROG Crosshair X670E Gene.
+
 ## Screenshots
 
 ![Form Browser](docs/form-browser.png)
