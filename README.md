@@ -56,8 +56,7 @@ before/after preview and gray protection.*
   Verified on a 97-board sweep (589 checks, 0 failures; every no-edit
   save byte-identical to factory).
 - **Headless CLI** - `--romsave`, `--imglist`, `--imgswap`,
-  `--ucodeswap`, `--suppwhy`, `--rename`, ... full mode reference in
-  [README.txt](README.txt).
+  `--ucodeswap`, `--suppwhy`, `--rename`, and more.
 
 ## Building & running
 
@@ -78,4 +77,5 @@ encoder if the DLL is missing.
 
 MIT - see [LICENSE.txt](LICENSE.txt). The Form Browser / HII-editor UX
 is inspired by [boringboredom/UEFI-Editor](https://github.com/boringboredom/UEFI-Editor);
-no code is copied from it - attribution details in README.txt.
+no code is copied from it. Bundled-component notices live in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

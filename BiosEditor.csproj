@@ -30,19 +30,13 @@
          Copied next to the exe on build AND publish; Lzma7zNative probes it at
          startup and silently falls back to the managed engine when absent. -->
     <None Include="native\lzma7zenc\lzma7zenc.dll" Link="lzma7zenc.dll" CopyToOutputDirectory="PreserveNewest" />
-    <!-- Hand-written package doc. Kept in the SOURCE dir and csproj-copied so
-         republishes (rm -rf stage + cp) can never wipe it again - the 12-19
-         republish lost the old hand-placed README.txt exactly this way.
-         Two packaging headers: README.txt = framework-dependent package,
-         README-trim.txt = trimmed self-contained package (different runtime
-         story). Trimmed publishes pass -p:TrimPackage=true to swap which
-         file becomes the package readme\README.txt. Feature sections must
-         stay in sync between the two files. -->
-    <None Include="README.txt" Link="readme\README.txt" CopyToOutputDirectory="PreserveNewest" Condition="'$(TrimPackage)' != 'true'" />
-    <None Include="README-trim.txt" Link="readme\README.txt" CopyToOutputDirectory="PreserveNewest" Condition="'$(TrimPackage)' == 'true'" />
+    <!-- 2026-12-21: the CLI-doc package readmes (README.txt / README-trim.txt,
+         swapped via -p:TrimPackage=true) were removed on user request -
+         "hardly useful for humans"; README.md in the repo is the only prose
+         doc. Legal docs still ship in the readme\ subfolder. -->
     <!-- Legal: project license + upstream attributions (7-Zip/LZMA SDK public
          domain, UEFITool BSD-2, IFRExtractor-RS BSD-2, .NET runtime; the
-         UEFI-Editor inspired-by note lives in the READMEs). All package docs
+         UEFI-Editor inspired-by note lives in README.md). All package docs
          ship in the readme\ subfolder (user request 2026-12-21). -->
     <None Include="LICENSE.txt" Link="readme\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="THIRD-PARTY-NOTICES.txt" Link="readme\THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
