@@ -1,6 +1,6 @@
-// The Customize hub's queue of image edits, shared by the Images and Recolor tabs. Swaps in one store
-// or bank build on each other, so both tabs must add, replace and undo them through one owner. After
-// each change the queue rewrites the editor's ImageWork, which SaveRom reads.
+// The Customize window's queue of image edits (swaps and recolors). Edits in one store or bank build on
+// each other, so they are all added, replaced and undone here. After each change the queue rewrites the
+// editor's ImageWork, which SaveRom reads.
 using System.Drawing;
 
 namespace BiosEditor;
@@ -161,7 +161,7 @@ sealed class ImageQueue
         }
     }
 
-    // ================= texts both tabs show =================
+    // ================= texts for the user =================
 
     /// <summary>Offset that tells slots apart: the record inside its store or bank, else the section
     /// offset.</summary>
@@ -200,16 +200,25 @@ sealed class ImageQueue
             : $"{over:N0} B too large — recompressed, as JPEG if needed, to fit {budget:N0} B";
     }
 
-    // ================= slot grid both tabs show =================
+    // ================= slot grid =================
 
-    public const int ColSection = 1, ColOffset = 2, ColKind = 3, ColDims = 4;
+    public const int ColThumb = 1, ColSection = 2, ColOffset = 3, ColKind = 4, ColDims = 5;
 
-    public static void FillGrid(DataGridView grid, List<ImageSwap.Slot> slots, bool withStream)
+    public static void FillGrid(DataGridView grid, List<ImageSwap.Slot> slots)
     {
-        foreach (var (name, w) in new[] { ("#", 56), ("section", 92), ("offset", 92), ("kind", 56), ("dims", 88), ("budget", 84) })
+        foreach (var (name, w) in new[] { ("#", 48), ("section", 92), ("offset", 92), ("kind", 56), ("dimensions", 92),
+            ("budget", 84), ("stream", 84), ("model", 76) })
             grid.Columns.Add(Ui.GridCol(name, w));
-        if (withStream) grid.Columns.Add(Ui.GridCol("stream", 84));
-        grid.Columns.Add(Ui.GridCol("model", 76));
+        var thumb = new DataGridViewImageColumn
+        {
+            HeaderText = "image",
+            Width = ImageThumbs.MaxW + 12,
+            SortMode = DataGridViewColumnSortMode.NotSortable,
+            ImageLayout = DataGridViewImageCellLayout.Normal,
+        };
+        thumb.DefaultCellStyle.NullValue = null;        // no red X while it is still loading
+        thumb.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+        grid.Columns.Insert(ColThumb, thumb);
         var st = Ui.GridCol("status", 180);
         st.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
         st.FillWeight = 100;
@@ -218,13 +227,11 @@ sealed class ImageQueue
         for (int i = 0; i < rows.Length; i++)
         {
             var s = slots[i];
-            var v = new List<object> { s.Idx.ToString(), s.OwnSec >= 0 ? $"0x{s.OwnSec:X8}" : "main", $"0x{Offset(s):X8}",
-                s.KindName, $"{s.Width}x{s.Height}", s.Budget.ToString("N0") };
-            if (withStream) v.Add(s.StreamDisplay);
-            v.Add(s.ModelName);
-            v.Add("");
-            rows[i] = new DataGridViewRow { Tag = s, Height = grid.RowTemplate.Height };
-            rows[i].CreateCells(grid, v.ToArray());
+            object?[] v = [s.Idx.ToString(), null, s.OwnSec >= 0 ? $"0x{s.OwnSec:X8}" : "main", $"0x{Offset(s):X8}",
+                s.KindName, $"{s.Width}x{s.Height}", s.Budget.ToString("N0"),
+                s.StreamDisplay, s.ModelName, ""];
+            rows[i] = new DataGridViewRow { Tag = s, Height = ImageThumbs.MaxH + 6 };
+            rows[i].CreateCells(grid, v!);
         }
         grid.Rows.AddRange(rows);
     }

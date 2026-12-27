@@ -135,8 +135,6 @@ sealed partial class HiiEditorForm
         bar.Items.Add(MkBtn("Unsuppress all", (_, _) => BrowserUnsuppressAll(false), "Turn every splicable suppression off — unsuppressed via 29 02 splice at save", UiIcons.Eye));
         bar.Items.Add(MkBtn("Clear toggles", (_, _) => BrowserUnsuppressAll(true), "Reset every suppression back to active", UiIcons.Clear));
         bar.Items.Add(MkBtn("Reload model", (_, _) => { BrowserBuildModel(rescan: true); BrowserRefreshNav(); if (_bmodel != null && _bmodel.Forms.Count > 0) BrowserShowForm(_bmodel.Forms[0]); }, "Re-scan the blob and rebuild the browser model", UiIcons.Reload));
-        if (_setupDoc != null) bar.Items.Add(MkBtn("Save setupdata…", (_, _) => BrowserSaveDoc(_setupDoc, "setupdata.bin"), "Write the edited setupdata blob (fingerprint byte edits) to a file", UiIcons.SaveDoc));
-        if (_amitseDoc != null) bar.Items.Add(MkBtn("Save AMITSE…", (_, _) => BrowserSaveDoc(_amitseDoc, "amitse.bin"), "Write the edited AMITSE blob (menu form ids) to a file", UiIcons.SaveDoc));
         // The dense model stats moved to the bottom status strip (_bStat) — they overflowed
         // this bar and were crushing the search box.
         _bTitle = new ToolStripLabel
@@ -254,10 +252,15 @@ sealed partial class HiiEditorForm
         _bFidNodes.Clear();
         // Menu root: each entry nests the form it points at, and forms nest their Ref targets. The
         // flat Forms root is the full index and BrowserJumpToForm's target.
-        var menuRoot = new TreeNode($"Menu ({_bmodel.Menu.Count})") { Tag = "menu" };
-        foreach (var me in _bmodel.Menu)
+        // Several AMITSE records can open the same form; those share one node (the menu grid still
+        // lists every record).
+        var tops = _bmodel.Menu.DistinctBy(x => x.FormId).ToList();
+        var hints = MenuHints(_bmodel, tops);
+        var menuRoot = new TreeNode($"Menu ({tops.Count})") { Tag = "menu" };
+        foreach (var me in tops)
         {
-            var meNode = new TreeNode($"{Trunc(me.Name, 56)}  [0x{me.FormId:X4}]") { Tag = me };
+            string hint = hints.TryGetValue(me.FormId, out var h) ? $" — {h}" : "";
+            var meNode = new TreeNode($"{Trunc(me.Name, 56)}{hint}  [0x{me.FormId:X4}]") { Tag = me };
             var fo = _bmodel.Forms.FirstOrDefault(x => x.Fid == me.FormId);
             if (fo != null) AddRefBranch(meNode, fo, new HashSet<ushort> { fo.Fid }, 0);
             menuRoot.Nodes.Add(meNode);
@@ -276,6 +279,26 @@ sealed partial class HiiEditorForm
         formRoot.Expand();
         _bNav.EndUpdate();
         BrowserUpdateStat();
+    }
+
+    // Different forms can carry the same title (two "Boot" pages: the board maker's and AMI's
+    // stock one, both in one form set). Name the first setting that only that page has.
+    internal static Dictionary<ushort, string> MenuHints(BrowserModel m, List<MenuEntry> tops)
+    {
+        var hints = new Dictionary<ushort, string>();
+        foreach (var grp in tops.GroupBy(x => x.Name.Trim(), StringComparer.OrdinalIgnoreCase).Where(x => x.Count() > 1))
+        {
+            var forms = grp.Select(x => m.Forms.First(f => f.Fid == x.FormId)).ToList();
+            for (int i = 0; i < forms.Count; i++)
+            {
+                var others = forms.Where((_, k) => k != i).SelectMany(f => f.Questions).Select(q => q.Name).ToHashSet();
+                var own = forms[i].Questions.FirstOrDefault(q => q.Name.Trim().Length > 0 && !others.Contains(q.Name));
+                hints[forms[i].Fid] = forms[i].Questions.Count == 0 ? "no settings"
+                    : own != null ? $"with \"{Trunc(own.Name.Trim(), 32)}\""
+                    : $"{forms[i].Questions.Count} settings";
+            }
+        }
+        return hints;
     }
 
     // Nest a form's Ref targets. `path` guards against cycles, `seen` removes duplicates under one
@@ -344,6 +367,13 @@ sealed partial class HiiEditorForm
         foreach (var (t, w) in cols)
             g.Columns.Add(t, t);
         for (int i = 0; i < cols.Length; i++) g.Columns[i].Width = cols[i].Width;
+        // The first and last column share the space left, so the grid always fits its pane.
+        foreach (int i in new[] { 0, cols.Length - 1 })
+        {
+            g.Columns[i].MinimumWidth = 180;
+            g.Columns[i].FillWeight = cols[i].Width;
+            g.Columns[i].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+        }
         g.Columns[0].DefaultCellStyle.Font = Ui.NameFont; // name column: semibold for hierarchy
     }
 
@@ -639,7 +669,7 @@ sealed partial class HiiEditorForm
         BrowserUpdateDepPanel();
     }
 
-    void ShowFormCols() => ShowCols(("Name", 470), ("Type", 80), ("Access Lvl", 70), ("Failsafe", 65), ("Optimal", 65), ("Suppress If", 85), ("Range", 78), ("Info", 430));
+    void ShowFormCols() => ShowCols(("Name", 470), ("Type", 80), ("Access level", 92), ("Failsafe", 65), ("Optimal", 65), ("Suppress If", 85), ("Range", 78), ("Info", 430));
 
     void BrowserShowForm(BForm fo)
     {
@@ -670,12 +700,14 @@ sealed partial class HiiEditorForm
         if (!qMatch && matchingOpts.Count == 0) return;
         string info = InfoCellText(q);
         if (formCtx != null) info = formCtx + (info.Length > 0 ? " · " + info : "");
+        // A link to another form has no value, so its access and default bytes say nothing useful.
+        bool link = q.Kind == BKind.Ref;
         int qi = g.Rows.Add(
-            q.Kind == BKind.Ref ? "↪ " + q.Name : q.Name,
+            link ? "↪ " + q.Name : q.Name,
             q.KindName,
-            q.FpMatch >= 0 ? q.Access.ToString("X2") : "—",
-            q.FpMatch >= 0 ? q.Failsafe.ToString("X2") : "—",
-            q.FpMatch >= 0 ? q.Optimal.ToString("X2") : "—",
+            link ? "" : q.FpMatch >= 0 ? q.Access.ToString("X2") : "—",
+            link ? "" : q.FpMatch >= 0 ? q.Failsafe.ToString("X2") : "—",
+            link ? "" : q.FpMatch >= 0 ? q.Optimal.ToString("X2") : "—",
             SuppCellText(q),
             RangeCellText(q),
             info);
@@ -788,7 +820,9 @@ sealed partial class HiiEditorForm
     {
         var sb = new StringBuilder();
         if (q.Kind == BKind.Ref && q.Fid is int tf) sb.Append($"→ form 0x{tf & 0xFFFF:X4}");
-        if (q.VsName.Length > 0 || q.VarOff != 0) sb.Append($"{(sb.Length > 0 ? " · " : "")}VS {q.VsName} off 0x{q.VarOff:X4}");
+        // A link normally has no storage: offset 0xFFFF and no variable store.
+        bool stored = q.Kind == BKind.Ref ? q.VsName.Length > 0 && q.VarOff != 0xFFFF : q.VsName.Length > 0 || q.VarOff != 0;
+        if (stored) sb.Append($"{(sb.Length > 0 ? " · " : "")}VS {q.VsName} off 0x{q.VarOff:X4}");
         if (q.DefaultId is ushort di) sb.Append($"{(sb.Length > 0 ? " · " : "")}default id {di}");
         else if (q.DefaultVal is long dv) sb.Append($"{(sb.Length > 0 ? " · " : "")}default {dv}");
         // Caps are shown in the "Range" column (RangeCellText).
@@ -852,7 +886,8 @@ sealed partial class HiiEditorForm
                 else EditOpt(o);
                 break;
             case BQ q:
-                switch (e.ColumnIndex)
+                // the access and default cells are blank on a link, so they follow it too
+                switch (q.Kind == BKind.Ref && e.ColumnIndex is >= 2 and <= 4 ? 0 : e.ColumnIndex)
                 {
                     case 0: case 1: case 6: case 7: // name/type/Range/Info -> Ref jump or caps+field menu
                         if (q.Kind == BKind.Ref && q.Fid is int tf) BrowserJumpToForm((ushort)tf);
@@ -1222,6 +1257,8 @@ sealed partial class HiiEditorForm
                 if (q2.Fid is int tf)
                     menu.Items.Add($"Go to form 0x{tf & 0xFFFF:X4}", null, (_, _) => BrowserJumpToForm((ushort)tf));
                 menu.Items.Add("Set destination form…", null, (_, _) => EditRefTarget(q2));
+                if (q2.FpMatch >= 0)
+                    menu.Items.Add($"Access level…  (currently {q2.Access:X2})", null, (_, _) => EditFpByte(q2, 16, "Access Level"));
             }
         }
         if (menu.Items.Count == 0) return;
@@ -1245,7 +1282,11 @@ sealed partial class HiiEditorForm
                 break;
             case MenuEntry me:
             {
-                menu.Items.Add($"Set destination form…  (currently → 0x{me.FormId:X4})", null, (_, _) => RetargetMenu(me));
+                var recs = _bmodel?.Menu.Where(x => x.FormId == me.FormId).ToList() ?? [me];
+                foreach (var rec in recs)
+                    menu.Items.Add(recs.Count == 1
+                        ? $"Set destination form…  (currently → 0x{me.FormId:X4})"
+                        : $"Set destination form of menu record at AMITSE 0x{rec.EntryOff:X}…  (currently → 0x{rec.FormId:X4})", null, (_, _) => RetargetMenu(rec));
                 var fo = _bmodel?.Forms.FirstOrDefault(x => x.Fid == me.FormId);
                 if (fo != null)
                 {

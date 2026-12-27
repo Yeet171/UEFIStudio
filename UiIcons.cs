@@ -31,6 +31,16 @@ static class UiIcons
         return bmp;
     }
 
+    /// <summary>A copy of an icon in another ink color.</summary>
+    public static Bitmap Tint(Bitmap icon, Color ink)
+    {
+        var bmp = new Bitmap(icon.Width, icon.Height);
+        for (int y = 0; y < icon.Height; y++)
+            for (int x = 0; x < icon.Width; x++)
+                bmp.SetPixel(x, y, Color.FromArgb(icon.GetPixel(x, y).A, ink));
+        return bmp;
+    }
+
     static GraphicsPath RoundRect(float x, float y, float w, float h, float r)
     {
         var p = new GraphicsPath();
@@ -49,7 +59,7 @@ static class UiIcons
         g.DrawLine(p, 3, 12.6F, 13, 12.6F);
     });
 
-    // Save edited blob — arrow into tray (export/write)
+    // Export — arrow into tray (export/write)
     public static readonly Bitmap SaveBlob = Draw((g, p) =>
     {
         g.DrawLine(p, 8, 3F, 8, 9.4F);

@@ -125,11 +125,31 @@ static class Ui
         return ts;
     }
 
+    static readonly object PrimaryTag = new();
+
+    /// <summary>Mark the one toolbar button that is the main action: solid accent, dark text and icon.</summary>
+    public static ToolStripButton PrimaryItem(ToolStripButton b)
+    {
+        b.Tag = PrimaryTag;
+        b.ForeColor = OnAccent;
+        if (b.Image is Bitmap icon) b.Image = UiIcons.Tint(icon, OnAccent);
+        b.Margin = new Padding(4, 1, 4, 2);
+        return b;
+    }
+
     public static void DarkItem(ToolStripItem it)
     {
-        it.ForeColor = Text;
-        if (it is ToolStripMenuItem m)
+        it.ForeColor = ReferenceEquals(it.Tag, PrimaryTag) ? OnAccent : Text;
+        if (it is ToolStripDropDownItem { HasDropDownItems: true } m)
+        {
+            if (it is not ToolStripMenuItem)
+            {
+                m.DropDown.Renderer = new DarkRenderer();
+                m.DropDown.BackColor = MenuBg;
+                m.DropDown.Font = UIFont;
+            }
             foreach (ToolStripItem sub in m.DropDownItems) DarkItem(sub);
+        }
         if (it is ToolStripControlHost h && h.Control is TextBox tb) DarkText(tb);
     }
 
@@ -174,6 +194,20 @@ static class Ui
     sealed class DarkRenderer : ToolStripProfessionalRenderer
     {
         public DarkRenderer() : base(new DarkColorTable()) { }
+
+        protected override void OnRenderButtonBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!ReferenceEquals(e.Item.Tag, PrimaryTag)) { base.OnRenderButtonBackground(e); return; }
+            using var b = new SolidBrush(e.Item.Selected && !e.Item.Pressed ? AccentHot : Accent);
+            e.Graphics.FillRectangle(b, new Rectangle(Point.Empty, e.Item.Size));
+        }
+
+        // The stock arrow is black, which disappears on the dark bar.
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = Text;
+            base.OnRenderArrow(e);
+        }
     }
 
     // ---- owner-drawn dark TreeView ----
@@ -391,6 +425,38 @@ static class Ui
         return b;
     }
 
+    // ---- transparency checkerboard ----
+
+    /// <summary>Two mid grays, so that black and white artwork both stay visible on it.</summary>
+    public static void Checkerboard(Graphics g, Rectangle r, int cell)
+    {
+        using var a = new SolidBrush(Color.FromArgb(88, 92, 100));
+        using var b = new SolidBrush(Color.FromArgb(120, 125, 134));
+        g.FillRectangle(a, r);
+        for (int y = 0; y * cell < r.Height; y++)
+            for (int x = y & 1; x * cell < r.Width; x += 2)
+                g.FillRectangle(b, Rectangle.Intersect(r, new Rectangle(r.X + x * cell, r.Y + y * cell, cell, cell)));
+    }
+
+    /// <summary>Picture preview (zoomed to fit) with a checkerboard behind the image.</summary>
+    public sealed class PreviewBox : PictureBox
+    {
+        public PreviewBox()
+        {
+            SizeMode = PictureBoxSizeMode.Zoom;
+            BackColor = Input;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            base.OnPaintBackground(e);
+            if (Image is not { } img) return;
+            double k = Math.Min((double)ClientSize.Width / img.Width, (double)ClientSize.Height / img.Height);
+            int w = (int)(img.Width * k), h = (int)(img.Height * k);    // same rounding as Zoom
+            Checkerboard(e.Graphics, new Rectangle((ClientSize.Width - w) / 2, (ClientSize.Height - h) / 2, w, h), 8);
+        }
+    }
+
     // ---- flat panel headers (pane titles) ----
     // Hand-painted strip with an accent dot, a left title and an optional right status (Label can't do
     // two alignments).
@@ -430,9 +496,12 @@ static class Ui
             g.SmoothingMode = oldSmooth;
             TextRenderer.DrawText(g, _title, Font, new Rectangle(27, 0, Width - 37, Height), Ui.Text,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
-            if (!string.IsNullOrEmpty(_status))
-                TextRenderer.DrawText(g, _status, Font, new Rectangle(8, 0, Width - 16, Height), Ui.Dim,
-                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            // the status gets what the title leaves over; a longer one ends in "…"
+            int left = 27 + TextRenderer.MeasureText(g, _title, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + 12;
+            if (!string.IsNullOrEmpty(_status) && Width - 8 > left)
+                TextRenderer.DrawText(g, _status, Font, new Rectangle(left, 0, Width - 8 - left, Height), Ui.Dim,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine
+                    | TextFormatFlags.EndEllipsis);
             // hairline under the header to separate it from the pane content
             using var pen = new Pen(Hair);
             g.DrawLine(pen, 0, Height - 1, Width - 1, Height - 1);

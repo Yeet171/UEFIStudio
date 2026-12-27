@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
-// "Recolor" module of the BIOS Customization hub: HSV shift of one image slot, re-encoded in the slot's
-// format and queued through the hub's ImageQueue.
+// Recolor sliders of the Images window (hue, saturation, brightness), and the pixel work behind them:
+// the HSV shift and the encoders that put the result back in the slot's format.
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -9,188 +9,29 @@ namespace BiosEditor;
 
 sealed class ColorRecolorPanel : UserControl
 {
-    readonly List<ImageSwap.Slot> _slots;
-    readonly ImageQueue _queue;                        // shared with the Images tab
-
-    // The picture the sliders work on: the slot's current image, or the one its queued recolor
-    // started from.
-    sealed class Src
+    /// <summary>What the sliders say: hue in degrees, the others in percent.</summary>
+    public readonly record struct Shift(int Hue, int Sat, int Val, bool KeepGrays)
     {
-        public ImageSwap.Slot Slot = null!;
-        public byte[] Data = Array.Empty<byte>();
-        public Bitmap? Shown;                          // on screen, UI thread only
-        public Bitmap? Bmp;                            // read by the background work, under lock
+        public bool IsZero => Hue == 0 && Sat == 0 && Val == 0;
+        public override string ToString() =>
+            $"H{FmtSigned(Hue)}° S{FmtSigned(Sat)} V{FmtSigned(Val)}{(KeepGrays ? ", gray-prot" : "")}";
     }
-    Src? _src;
 
-    // UI
-    readonly Ui.PaneHeader _hdr = new();
-    readonly DataGridView _grid = new();
-    readonly TextBox _filter = new();
-    readonly PictureBox _pvOrig = new(), _pvNew = new();
-    readonly Label _infoOrig = new(), _infoNew = new();
-    readonly ToolStripStatusLabel _status = new();
     readonly DarkTrackBar _tHue = new(), _tSat = new(), _tVal = new();
     readonly Label _lHue = new(), _lSat = new(), _lVal = new();
     readonly CheckBox _chkGray = new();
-    readonly Button _bApply = new(), _bReset = new(), _bClear = new();
-    readonly Button _bSave = new(), _bClose = new();
-    readonly Action _saveRom;
-    readonly Action _closeHub;
-    int _dirtyGen;                        // slider-drag debounce
-    int _pvGen;                           // stale async-preview discard counter
-    System.Windows.Forms.Timer? _pvTimer;
+    readonly Button _bReset = new();
+    bool _quiet;                                       // Value is being set by code
 
-    public ColorRecolorPanel(List<ImageSwap.Slot> slots, ImageQueue queue, Action saveRom, Action closeHub)
+    /// <summary>Raised when the user moves a slider, resets them or ticks the box.</summary>
+    public event Action? Changed;
+
+    public const int FixedHeight = 140;
+
+    public ColorRecolorPanel()
     {
-        _slots = slots;
-        _queue = queue;
-        _saveRom = saveRom;
-        _closeHub = closeHub;
-        Dock = DockStyle.Fill;
         BackColor = Ui.Panel;
-        BuildUi();
-        ImageQueue.FillGrid(_grid, _slots, withStream: false);
-        _hdr.Status = $"{slots.Count:N0} image slot(s)";
-        SetStatus("Pick a slot, move the sliders for a live preview, then Apply Recolor — the ROM write happens on Save (Ctrl+R in the editor).");
-        if (_grid.Rows.Count > 0) { _grid.ClearSelection(); _grid.Rows[0].Selected = true; }
-        _queue.SlotChanged += SlotChanged;
-        _queue.Changed += QueueChanged;
-    }
-
-    // ================= UI =================
-
-    void BuildUi()
-    {
-        _hdr.Accent = Ui.NodeWarn;
-        _hdr.Title = "RECOLOR — HSV shift of a single image";
-        var hdrWrap = new Panel { Height = 26, Dock = DockStyle.Top, BackColor = Ui.Bar };
-        _hdr.Dock = DockStyle.Fill;
-        hdrWrap.Controls.Add(_hdr);
-        Controls.Add(hdrWrap);
-
-        // ---- action bar (added before the StatusStrip so the strip keeps the bottom edge) ----
-        var bar = new Panel { Dock = DockStyle.Bottom, Height = 52, BackColor = Ui.Bar };
-        var barLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Ui.Hair };
-        bar.Controls.Add(barLine);
-        Mk("Apply Recolor", _bApply, () => ApplyRecolor(), true, 118);
-        Mk("Reset Sliders", _bReset, () => ResetSliders(), false, 112);
-        Mk("Clear Recolor", _bClear, () => ClearRecolor(), false, 112);
-        Mk("Save ROM…", _bSave, () => _saveRom(), false, 106);
-        Mk("Close", _bClose, () => _closeHub(), false, 88);
-        _bApply.SetBounds(12, 9, 118, 34);
-        _bReset.SetBounds(138, 9, 112, 34);
-        _bClear.SetBounds(258, 9, 112, 34);
-        bar.Controls.AddRange(new Control[] { _bApply, _bReset, _bClear, _bSave, _bClose });
-        void LayoutBar()
-        {
-            int w = bar.ClientSize.Width;
-            _bClose.SetBounds(w - 12 - 88, 9, 88, 34);
-            _bSave.SetBounds(w - 12 - 88 - 8 - 106, 9, 106, 34);
-        }
-        bar.SizeChanged += (_, _) => LayoutBar();
-        bar.HandleCreated += (_, _) => LayoutBar();
-        Controls.Add(bar);
-
-        var status = new StatusStrip { Dock = DockStyle.Bottom, BackColor = Ui.Bar, SizingGrip = false };
-        _status.Spring = true;
-        _status.TextAlign = ContentAlignment.MiddleLeft;   // a long line loses its end, not both ends
-        status.Items.Add(_status);
-        Ui.DarkBar(status);
-        Controls.Add(status);
-
-        var split = new SplitContainer
-        {
-            Dock = DockStyle.Fill,
-            BackColor = Ui.Bg,
-            SplitterWidth = 5,
-        };
-        split.Panel1.BackColor = Ui.Panel;
-        split.Panel2.BackColor = Ui.Panel;
-        Controls.Add(split);
-        split.BringToFront();
-
-        // Left: filter + slot grid (same interaction model as the Images tab)
-        var fbar = new Panel { Dock = DockStyle.Top, Height = 38, BackColor = Ui.Panel };
-        var fl = new Label
-        {
-            Text = "filter:",
-            AutoSize = true,
-            ForeColor = Ui.Muted,
-            Font = Ui.UIFont,
-            Location = new Point(10, 10),
-        };
-        Ui.DarkText(_filter);
-        _filter.BorderStyle = BorderStyle.None; // WrapFrame draws the palette-colored edge
-        _filter.SetBounds(58, 6, 240, 26);
-        var ff = Ui.WrapFrame(_filter);
-        ff.SetBounds(57, 5, 242, 28);
-        ff.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-        var hint = new Label
-        {
-            Text = "— kind / size / offset",
-            AutoSize = true,
-            ForeColor = Ui.Dim,
-            Font = Ui.UIFont,
-            Location = new Point(308, 10),
-        };
-        fbar.Controls.AddRange(new Control[] { fl, ff, hint });
-        _filter.TextChanged += (_, _) => ApplyFilter();
-        split.Panel1.Controls.Add(_grid);
-        split.Panel1.Controls.Add(fbar);
-
-        Ui.DarkGrid(_grid);
-        _grid.Dock = DockStyle.Fill;
-        _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-        _grid.MultiSelect = false;
-        _grid.SelectionChanged += (_, _) => ShowSlot();
-
-        // Right: previews (stretch) + sliders — actions live in the bottom bar
-        var tlp = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 7,
-            BackColor = Ui.Panel,
-            Padding = new Padding(10, 8, 10, 8),
-        };
-        tlp.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));   // ORIGINAL header
-        tlp.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));   // original preview
-        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));   // original info
-        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));   // RECOLORED header
-        tlp.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));   // recolored preview
-        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));   // recolored info
-        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 138f));  // sliders
-        split.Panel2.Controls.Add(tlp);
-
-        var hdrO = new Ui.PaneHeader { Title = "ORIGINAL", Accent = Ui.NodeBlue, Dock = DockStyle.Fill };
-        var hdrN = new Ui.PaneHeader { Title = "RECOLORED (live preview)", Accent = Ui.Accent2, Dock = DockStyle.Fill };
-        tlp.Controls.Add(hdrO, 0, 0);
-        tlp.Controls.Add(hdrN, 0, 3);
-
-        foreach (var pb in new[] { _pvOrig, _pvNew })
-        {
-            pb.Dock = DockStyle.Fill;
-            pb.SizeMode = PictureBoxSizeMode.Zoom;
-            pb.BackColor = Ui.Input;
-        }
-        tlp.Controls.Add(_pvOrig, 0, 1);
-        tlp.Controls.Add(_pvNew, 0, 4);
-
-        foreach (var lb in new[] { _infoOrig, _infoNew })
-        {
-            lb.Dock = DockStyle.Fill;
-            lb.ForeColor = Ui.Muted;
-            lb.Font = Ui.UIFont;
-            lb.TextAlign = ContentAlignment.TopLeft;
-            lb.Text = "";
-        }
-        tlp.Controls.Add(_infoOrig, 0, 2);
-        tlp.Controls.Add(_infoNew, 0, 5);
-
-        // Sliders (row 6): hue / saturation / brightness + gray protection
-        var sliders = new TableLayoutPanel
+        var rows = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 3,
@@ -198,47 +39,75 @@ sealed class ColorRecolorPanel : UserControl
             BackColor = Ui.Panel,
             Padding = new Padding(0, 2, 0, 0),
         };
-        sliders.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86f));
-        sliders.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        sliders.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64f));
-        for (int r = 0; r < 4; r++) sliders.RowStyles.Add(new RowStyle(SizeType.Absolute, 32f));
-        AddSliderRow(sliders, 0, "hue", _tHue, _lHue, -180, 180);
-        AddSliderRow(sliders, 1, "satur.", _tSat, _lSat, -100, 100);
-        AddSliderRow(sliders, 2, "bright", _tVal, _lVal, -100, 100);
+        rows.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86f));
+        rows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        rows.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64f));
+        for (int r = 0; r < 3; r++) rows.RowStyles.Add(new RowStyle(SizeType.Absolute, 32f));
+        rows.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));
+        AddSliderRow(rows, 0, "hue", _tHue, _lHue, -180, 180);
+        AddSliderRow(rows, 1, "saturation", _tSat, _lSat, -100, 100);
+        AddSliderRow(rows, 2, "brightness", _tVal, _lVal, -100, 100);
+
+        var last = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Panel, Margin = new Padding(0) };
         _chkGray.AutoSize = true;
         _chkGray.Checked = true;
-        _chkGray.Text = "protect grays (low-saturation pixels stay untouched)";
+        _chkGray.Text = "protect grays (black, white and gray stay as they are)";
         _chkGray.ForeColor = Ui.Muted;
         _chkGray.Font = Ui.UIFont;
-        _chkGray.Margin = new Padding(3, 6, 0, 0);
-        _chkGray.CheckedChanged += (_, _) => MarkDirty();
-        sliders.Controls.Add(_chkGray, 1, 3);
-        sliders.SetColumnSpan(_chkGray, 2);
-        tlp.Controls.Add(sliders, 0, 6);
+        _chkGray.Location = new Point(3, 8);
+        _chkGray.CheckedChanged += (_, _) => Raise();
+        _bReset.Text = "Reset Sliders";
+        _bReset.AutoSize = false;
+        _bReset.DarkButton(false);
+        _bReset.Dock = DockStyle.Right;
+        _bReset.Width = 112;
+        _bReset.Click += (_, _) => { Value = Value with { Hue = 0, Sat = 0, Val = 0 }; Changed?.Invoke(); };
+        last.Controls.Add(_chkGray);
+        last.Controls.Add(_bReset);
+        last.Padding = new Padding(0, 4, 0, 4);
+        rows.Controls.Add(last, 0, 3);
+        rows.SetColumnSpan(last, 3);
+        Controls.Add(rows);
 
-        void Mk(string text, Button b, Action a, bool primary, int w)
-        {
-            b.Text = text;
-            b.AutoSize = false;
-            b.Size = new Size(w, 34);
-            b.DarkButton(primary);
-            b.Click += (_, _) => a();
-        }
-
-        Load += (_, _) =>
-        {
-            split.SplitterDistance = Math.Max(380, (int)(split.Width * 0.52));
-            _pvTimer = new System.Windows.Forms.Timer { Interval = 90 };
-            _pvTimer.Tick += (_, _) =>
-            {
-                _pvTimer!.Stop();
-                if (_dirtyGen > 0) { _dirtyGen = 0; RecomputePreviewAsync(); }
-            };
-        };
-
-        foreach (var t in new[] { _tHue, _tSat, _tVal })
-            t.ValueChanged += (_, _) => MarkDirty();
+        foreach (var t in new[] { _tHue, _tSat, _tVal }) t.ValueChanged += (_, _) => Raise();
+        UpdateLabels();
     }
+
+    /// <summary>Whether the sliders can be moved. Use this, not Enabled: Windows draws the labels of a
+    /// disabled panel in near-black, unreadable on the dark background.</summary>
+    public bool Active
+    {
+        set { foreach (var c in new Control[] { _tHue, _tSat, _tVal, _bReset }) c.Enabled = value; }
+    }
+
+    /// <summary>Setting it does not raise Changed.</summary>
+    public Shift Value
+    {
+        get => new(_tHue.Value, _tSat.Value, _tVal.Value, _chkGray.Checked);
+        set
+        {
+            _quiet = true;
+            (_tHue.Value, _tSat.Value, _tVal.Value, _chkGray.Checked) = (value.Hue, value.Sat, value.Val, value.KeepGrays);
+            _quiet = false;
+            UpdateLabels();
+        }
+    }
+
+    void Raise()
+    {
+        if (_quiet) return;
+        UpdateLabels();
+        Changed?.Invoke();
+    }
+
+    void UpdateLabels()
+    {
+        _lHue.Text = FmtSigned(_tHue.Value) + "°";
+        _lSat.Text = FmtSigned(_tSat.Value);
+        _lVal.Text = FmtSigned(_tVal.Value);
+    }
+
+    static string FmtSigned(int v) => (v >= 0 ? "+" : "") + v;
 
     void AddSliderRow(TableLayoutPanel tlp, int row, string name, DarkTrackBar tb, Label valLbl, int min, int max)
     {
@@ -264,183 +133,35 @@ sealed class ColorRecolorPanel : UserControl
         tlp.Controls.Add(valLbl, 2, row);
     }
 
-    // ================= grid =================
-
-    void ApplyFilter() => ImageQueue.Filter(_grid, _filter.Text);
-
-    ImageSwap.Slot? SelSlot()
+    /// <summary>The recolored image, in the slot's format where that fits. Null data: no pixel would
+    /// change. Note names any loss.</summary>
+    internal static (byte[]? Data, string Note) Render(ImageSwap.Slot s, byte[] data, Bitmap src, Shift v, out Bitmap picture)
     {
-        if (_grid.SelectedRows.Count > 0 && _grid.SelectedRows[0].Visible)
-            return _grid.SelectedRows[0].Tag as ImageSwap.Slot;
-        if (_grid.Rows.Count > 0)
+        lock (src)
         {
-            foreach (DataGridViewRow r in _grid.Rows)
-                if (r.Visible) { _grid.ClearSelection(); r.Selected = true; return r.Tag as ImageSwap.Slot; }
+            picture = Recolor(src, v.Hue, v.Sat, v.Val, v.KeepGrays);
+            if (SamePixels(src, picture)) return (null, "");
         }
-        return null;
+        return RecolorPalette(data, v.Hue, v.Sat, v.Val, v.KeepGrays) is { } own ? (own, "") : EncodeFor(s, picture);
     }
 
-    // Hub convenience: jump to the slot the user selected on the Images tab.
-    public void SlotTo(int idx)
+    /// <summary>Exact copy of the picture as 32-bit pixels: drawing it would round see-through ones.
+    /// Null when it cannot be decoded.</summary>
+    internal static Bitmap? Decode(byte[] data)
     {
-        foreach (DataGridViewRow r in _grid.Rows)
-        {
-            if ((r.Tag as ImageSwap.Slot)?.Idx == idx)
-            {
-                if (!r.Visible) _filter.Text = "";   // TextChanged -> ApplyFilter unhides all
-                _grid.ClearSelection();
-                r.Selected = true;
-                if (r.Index >= 0)
-                {
-                    // The setter throws while the grid is on a never-shown tab; ShowModule() runs
-                    // SlotTo again once it is visible.
-                    try { _grid.FirstDisplayedScrollingRowIndex = r.Index; }
-                    catch (InvalidOperationException) { }
-                }
-                return;
-            }
-        }
-    }
-
-    // ================= previews / sliders =================
-
-    Src GetSrc(ImageSwap.Slot s)
-    {
-        if (_src != null && ReferenceEquals(_src.Slot, s)) return _src;
-        DropSrc();
-        _src = new Src { Slot = s };
         try
         {
-            _src.Data = _queue.For(s) is { Recolor: true, Base: { } start } ? start : s.ImageBytes();
-            using var ms = new MemoryStream(_src.Data);
+            using var ms = new MemoryStream(data);
             using var tmp = new Bitmap(ms);
-            var bmp = Recolor(tmp, 0, 0, 0, false);     // exact copy: drawing would round see-through pixels
-            _src.Shown = new Bitmap(bmp);
-            _src.Bmp = bmp;
+            return Recolor(tmp, 0, 0, 0, false);
         }
-        catch { /* not decodable: Bmp stays null */ }
-        return _src;
-    }
-
-    void DropSrc()
-    {
-        if (_src == null) return;
-        _pvOrig.Image = null;
-        _src.Shown?.Dispose();      // Bmp may still be in use by a background preview
-        _src = null;
-    }
-
-    void SlotChanged(ImageSwap.Slot s)
-    {
-        if (_src != null && ReferenceEquals(_src.Slot, s)) DropSrc();
-    }
-
-    void QueueChanged()
-    {
-        if (IsDisposed) return;
-        _queue.RefreshStatus(_grid);
-        SetBusy(_queue.Busy);
-        if (_queue.Busy) return;
-        if (_src is { Bmp: null }) DropSrc();   // may have been read in the middle of a swap
-        if (_src == null) ShowSlot();
-    }
-
-    void ShowSlot()
-    {
-        var s = SelSlot();
-        if (s == null)
-        {
-            _pvGen++;
-            _pvOrig.Image = _pvNew.Image = null;
-            _infoOrig.Text = _infoNew.Text = "";
-            return;
-        }
-        _pvGen++;                               // a preview of the previous slot is stale now
-        _infoOrig.Text = ImageQueue.Describe(s);
-
-        var src = GetSrc(s);
-        _pvOrig.Image = src.Shown;
-        if (src.Bmp == null)
-        {
-            _pvNew.Image = null;
-            _infoNew.Text = "this slot's image cannot be decoded, so it cannot be recolored";
-            _infoNew.ForeColor = Ui.Dim;
-            return;
-        }
-        MarkDirty();
-    }
-
-    static string FmtSigned(int v) => (v >= 0 ? "+" : "") + v;
-
-    void UpdateSliderLabels()
-    {
-        _lHue.Text = FmtSigned(_tHue.Value) + "°";
-        _lSat.Text = FmtSigned(_tSat.Value);
-        _lVal.Text = FmtSigned(_tVal.Value);
-    }
-
-    void MarkDirty()
-    {
-        _dirtyGen++;
-        UpdateSliderLabels();
-        try { _pvTimer?.Stop(); _pvTimer?.Start(); } catch { /* pre-Load */ }
-    }
-
-    void ResetSliders()
-    {
-        _tHue.Value = 0; _tSat.Value = 0; _tVal.Value = 0;
-        MarkDirty();
-    }
-
-    // Full recompute (pixel shift + encode + plan text) OFF the UI thread; a
-    // generation counter discards results superseded by newer slider moves.
-    async void RecomputePreviewAsync()
-    {
-        var s = SelSlot();
-        if (s == null) return;
-        var src = GetSrc(s);
-        if (src.Bmp == null) return;
-        int hue = _tHue.Value, sat = _tSat.Value, val = _tVal.Value;
-        bool prot = _chkGray.Checked;
-        var srcBmp = src.Bmp;
-        var data = src.Data;
-        int gen = ++_pvGen;
-        _infoNew.ForeColor = Ui.Dim;
-        try
-        {
-            var (outBmp, txt) = await Task.Run(() =>
-            {
-                Bitmap b;
-                lock (srcBmp) b = Recolor(srcBmp, hue, sat, val, prot);
-                bool moved = hue != 0 || sat != 0 || val != 0, same;
-                lock (srcBmp) same = SamePixels(srcBmp, b);
-                if (same) return (Bmp: b, Txt: moved && prot ? "no change: only grays, which are protected" : "no change");
-                var (enc, note) = RecolorPalette(data, hue, sat, val, prot) is { } pal ? (pal, "") : EncodeFor(s, b);
-                var kind = ImageSwap.DetectKind(enc, 0);
-                return (Bmp: b, Txt: note.Length > 0 ? $"{kind} {enc.Length:N0} B | {note}"
-                    : $"{kind} {enc.Length:N0} B | {ImageQueue.Plan(s, kind, enc.Length)}");
-            });
-            if (gen != _pvGen || IsDisposed) { outBmp.Dispose(); return; }
-            var old = _pvNew.Image;
-            _pvNew.Image = outBmp;
-            old?.Dispose();
-            _infoNew.Text = txt;
-            _infoNew.ForeColor = Ui.Muted;
-        }
-        catch (Exception ex)
-        {
-            if (gen == _pvGen && !IsDisposed)
-            {
-                _infoNew.Text = "recolor failed: " + ex.Message;
-                _infoNew.ForeColor = Ui.NodeRed;
-            }
-        }
+        catch { return null; }
     }
 
     // The recolored picture in the slot's own format where that fits. A PNG with transparency that is
     // still too big gets its colors rounded, since JPEG would turn the transparent parts black; JPEG
     // is the last resort. Note tells the user about any such loss.
-    static (byte[] Data, string Note) EncodeFor(ImageSwap.Slot s, Bitmap bmp)
+    internal static (byte[] Data, string Note) EncodeFor(ImageSwap.Slot s, Bitmap bmp)
     {
         byte[]? own = s.Kind switch
         {
@@ -727,7 +448,7 @@ sealed class ColorRecolorPanel : UserControl
         return ~crc;
     }
 
-    static bool SamePixels(Bitmap a, Bitmap b)
+    internal static bool SamePixels(Bitmap a, Bitmap b)
     {
         var rect = new Rectangle(0, 0, a.Width, a.Height);
         return ReadArgb(a, a.Width, a.Height, rect).AsSpan().SequenceEqual(ReadArgb(b, a.Width, a.Height, rect));
@@ -741,85 +462,5 @@ sealed class ColorRecolorPanel : UserControl
         ep.Param[0] = new EncoderParameter(Encoder.Quality, q);
         bmp.Save(ms, codec, ep);
         return ms.ToArray();
-    }
-
-    // ================= actions =================
-
-    async void ApplyRecolor()
-    {
-        var s = SelSlot();
-        if (s == null) return;
-        var src = GetSrc(s);
-        if (src.Bmp == null) { SetStatus($"slot {s.Idx}: not a decodable image — nothing to recolor"); return; }
-        if (_queue.Busy) return;
-        int hue = _tHue.Value, sat = _tSat.Value, val = _tVal.Value;
-        bool prot = _chkGray.Checked;
-        if (hue == 0 && sat == 0 && val == 0)
-        {
-            SetStatus("all sliders are zero — move one, or this recolor would be a no-op");
-            return;
-        }
-        string desc = $"H{FmtSigned(hue)}° S{FmtSigned(sat)} V{FmtSigned(val)}{(prot ? ", gray-prot" : "")}";
-        try
-        {
-            var srcBmp = src.Bmp;
-            bool same = await Task.Run(() =>
-            {
-                lock (srcBmp) { using var b = Recolor(srcBmp, hue, sat, val, prot); return SamePixels(srcBmp, b); }
-            });
-            if (same)
-            {
-                SetStatus($"slot {s.Idx}: nothing would change{(prot ? "; its colors are grays, which are protected" : "")}");
-                return;
-            }
-            if (IsDisposed || _queue.Busy) return;
-            SetStatus($"slot {s.Idx}: recoloring {s.Width}x{s.Height}…");
-            string note = "";
-            var so = await _queue.ApplyAsync(s, () =>
-            {
-                byte[]? own = RecolorPalette(src.Data, hue, sat, val, prot);
-                if (own != null) return own;
-                Bitmap b;
-                lock (srcBmp) b = Recolor(srcBmp, hue, sat, val, prot);
-                using (b) (own, note) = EncodeFor(s, b);
-                return own;
-            }, true, $"recolored ({desc})", src.Data, msg => SetStatus($"slot {s.Idx}: {msg}"));
-            SetStatus($"slot {s.Idx}: {desc}{(note.Length > 0 ? $" ({note})" : "")} — {so.Note} | {so.Encodes} encode(s) | queued — save the ROM (Ctrl+R) to write it");
-        }
-        catch (Exception ex) { SetStatus($"slot {s.Idx}: recolor FAILED — {ex.Message}"); }
-    }
-
-    async void ClearRecolor()
-    {
-        var s = SelSlot();
-        if (s == null || _queue.Busy) return;
-        if (_queue.For(s) is not { Recolor: true }) { SetStatus($"slot {s.Idx}: no recolor is queued there"); return; }
-        try
-        {
-            await _queue.ClearAsync(s);
-            SetStatus($"slot {s.Idx}: original image restored ({_queue.Count} edit(s) still queued)");
-        }
-        catch (Exception ex) { SetStatus($"slot {s.Idx}: clear FAILED — {ex.Message}"); }
-    }
-
-    void SetBusy(bool b)
-    {
-        _grid.Enabled = _filter.Enabled = !b;   // the swap rewrites data that selecting a row reads
-        _bSave.Enabled = _bClose.Enabled = !b;
-        _bApply.Enabled = !b;
-        _bReset.Enabled = !b;
-        _bClear.Enabled = !b;
-        UseWaitCursor = b;
-    }
-
-    void SetStatus(string s)
-    {
-        if (IsDisposed) return;
-        if (InvokeRequired)
-        {
-            try { BeginInvoke(() => SetStatus(s)); } catch { /* closing */ }
-            return;
-        }
-        _status.Text = s;
     }
 }

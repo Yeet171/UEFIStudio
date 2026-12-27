@@ -1,6 +1,6 @@
-// "BIOS Customization" hub (Ctrl+I): Images (ImageSwapForm) and Recolor (ColorRecolorPanel) tabs over
-// the image slots of the whole ROM. Both tabs edit through one ImageQueue, which keeps the editor's
-// ImageWork (the input of SaveRom) up to date.
+// "BIOS Customization" window (Ctrl+I): scans the whole ROM for image slots and hosts ImageSwapForm over
+// them. Its edits go through an ImageQueue, which keeps the editor's ImageWork (the input of SaveRom)
+// up to date.
 using System.Drawing;
 
 namespace BiosEditor;
@@ -14,13 +14,7 @@ sealed class CustomizeForm : Form
     readonly Action _saveRom;
 
     readonly Panel _host = new();
-    ImageSwapForm? _images;
-    ColorRecolorPanel? _recolor;
-
-    readonly Button _bImg = new(), _bRec = new();
-    readonly Panel _ulImg = new(), _ulRec = new();   // active-tab accent underline
     readonly string _baseTitle;
-    int _module = -1;
 
     public CustomizeForm(byte[] blob, string srcDesc, ImageWork work, Action saveRom,
         byte[]? rom = null, int targetSecOff = -1)
@@ -42,7 +36,7 @@ sealed class CustomizeForm : Form
         _queue.Changed += UpdateCount;
 
         BuildUi();
-        ShowModule(0);
+        UpdateCount();
     }
 
     // Closing hides the hub, so queued swaps can still be changed or cleared after reopening it. The
@@ -88,70 +82,18 @@ sealed class CustomizeForm : Form
         return found.SelectMany(l => l).ToList();
     }
 
-    const int TabH = 40, TabW = 112;
-
     void BuildUi()
     {
-        // ---- tab strip (added before the host, which is brought to front so Fill takes the rest)
-        // ----
-        var tabs = new Panel { Dock = DockStyle.Top, Height = TabH, BackColor = Ui.Bar };
-        var tabsLine = new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = Ui.Hair };
-        tabs.Controls.Add(tabsLine);
-        MkTab(_bImg, "Images", 0);
-        MkTab(_bRec, "Recolor", 1);
-        _bImg.SetBounds(14, 4, TabW, TabH - 8);
-        _bRec.SetBounds(14 + TabW + 6, 4, TabW, TabH - 8);
-        _ulImg.BackColor = _ulRec.BackColor = Ui.Accent;
-        _ulImg.SetBounds(14, TabH - 3, TabW, 2);
-        _ulRec.SetBounds(14 + TabW + 6, TabH - 3, TabW, 2);
-        tabs.Controls.AddRange(new Control[] { _bImg, _bRec, _ulImg, _ulRec });
-        Controls.Add(tabs);
-
-        // ---- module host ----
         _host.Dock = DockStyle.Fill;
         _host.BackColor = Ui.Panel;
         Controls.Add(_host);
-        _host.BringToFront();
 
-        _images = new ImageSwapForm(_slots, Text, _queue, _saveRom);
-        _images.EmbedIn(_host);
-
-        _recolor = new ColorRecolorPanel(_slots, _queue, _saveRom, Close);
-        _recolor.Visible = false;
-        _host.Controls.Add(_recolor);
+        new ImageSwapForm(_slots, Text, _queue, _saveRom).EmbedIn(_host);
 
         KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Escape) { e.Handled = true; Close(); }
         };
-    }
-
-    void MkTab(Button b, string title, int module)
-    {
-        b.Text = title;
-        b.FlatStyle = FlatStyle.Flat;
-        b.FlatAppearance.BorderSize = 0;
-        b.FlatAppearance.MouseOverBackColor = Ui.HoverBg;
-        b.BackColor = Ui.Bar;
-        b.ForeColor = Ui.Muted;
-        b.Font = Ui.UIFont;
-        b.TextAlign = ContentAlignment.MiddleCenter;
-        b.Cursor = Cursors.Hand;
-        b.Click += (_, _) => ShowModule(module);
-    }
-
-    void ShowModule(int i)
-    {
-        if (_module == i) return;
-        _module = i;
-        if (_images != null) _images.Visible = i == 0;
-        if (_recolor != null) _recolor.Visible = i == 1;
-        _bImg.ForeColor = i == 0 ? Ui.Accent : Ui.Muted;
-        _bRec.ForeColor = i == 1 ? Ui.Accent : Ui.Muted;
-        _ulImg.Visible = i == 0;
-        _ulRec.Visible = i == 1;
-        if (i == 1 && _images?.CurrentSlot is { } s) _recolor?.SlotTo(s.Idx);
-        UpdateCount();
     }
 
     void UpdateCount()

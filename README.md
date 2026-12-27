@@ -20,19 +20,21 @@ headless CLI for everything the GUI does.
 
 *Form Browser over an ASRock Z890 board's BIOS - the form navigation
 tree, the question grid (type / access / failsafe / optimal / Suppress
-If), and readable suppression conditions in the status bar.*
+If / range), and the suppression conditions of the selected question in
+the panel below.*
 
-![Customization hub - Images](docs/customization-hub.png)
+![Customization window](docs/customization-hub.png)
 
-*BIOS Customization hub, Images tab - 512 image slots inventoried from
-the ROM. Slot 116 (a 1920x1080 boot-logo JPEG) has a demo replacement
-loaded: smaller images are padded and larger ones re-compressed to fit
-the slot's factory size budget, so no ROM address ever moves.*
+*Customization window - 515 image slots inventoried from the ROM, each
+with a thumbnail. Slot 116 (a 1920x1080 boot-logo JPEG) has a demo
+replacement loaded: smaller images are padded and larger ones
+re-compressed to fit the slot's factory size budget, so no ROM address
+ever moves.*
 
-![Customization hub - Recolor](docs/customization-hub-recolor.png)
+![Customization window - recoloring](docs/customization-hub-recolor.png)
 
-*The hub's Recolor tab - HSV shift of a single slot image with a live
-before/after preview and gray protection.*
+*Recolor sliders in the same window - HSV shift of the selected image
+with a live before/after preview and gray protection.*
 
 ## Features
 
@@ -43,11 +45,15 @@ before/after preview and gray protection.*
   report.
 - **HII editor** - field-level edits with a session edit queue, undo,
   and prompt/help string renaming.
-- **Customization hub** - *Images*: inventory and swap every embedded
-  image slot, across the slot models found in the wild (ASRock nested
-  sections, ASUS packed stores and loose containers, Gigabyte raw
-  records and freeform records, MSI image banks). *Recolor*: per-image HSV shift
-  with live preview.
+- **Customization window** - *Images*: inventory and swap every embedded
+  image slot from a list with thumbnails, across the slot models found
+  in the wild (ASRock nested sections, ASUS packed stores and loose
+  containers, Gigabyte raw records and freeform records, MSI image
+  banks). *Recolor*: per-image HSV shift with live preview, in the same
+  window.
+- **One Save ROM button** - writes every queued edit (forms, strings,
+  images, microcode) into one image; partial exports sit in the Export
+  menu.
 - **Microcode swap** - splice newer/covering CPU microcode containers
   in from another BIOS, with a chipset-era check.
 - **AGESA swap** *(experimental)* - on AM4/AM5 images, list the AMD

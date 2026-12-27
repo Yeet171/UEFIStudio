@@ -124,7 +124,8 @@ sealed partial class HiiEditorForm : Form
     // Toolbar handles for the document-swap flow: SyncRomButtons adds/removes the
     // ROM-scoped buttons live when LoadNew re-binds to a different ROM (or to none).
     ToolStrip? _bar;
-    ToolStripButton? _saveBlobBtn, _saveRomBtn, _customizeBtn, _ucodeBtn;
+    ToolStripDropDownButton? _exportBtn;
+    ToolStripButton? _saveRomBtn, _customizeBtn, _ucodeBtn;
     TreeNode? _selNode;
     IfrOp? _curOp;
 
@@ -169,15 +170,15 @@ sealed partial class HiiEditorForm : Form
 
     // ---- single-window document switch: ConfirmSwitch, then LoadNew ----
 
-    /// <summary>Add or remove the ROM-only toolbar buttons (after Save-blob) for the current document.
+    /// <summary>Add or remove the ROM-only toolbar buttons (around Export) for the current document.
     /// Called by BuildUi and LoadNew.</summary>
     void SyncRomButtons()
     {
-        if (_bar == null || _saveBlobBtn == null) return;
+        if (_bar == null || _exportBtn == null) return;
         bool can = _rom != null && _secOff >= 0;
         if (can && _saveRomBtn == null)
         {
-            _saveRomBtn = MkBtn("Save ROM… (Ctrl+R)", (s, e) => SaveRom(), "Rebuild the whole ROM image and save it (Ctrl+R)", UiIcons.SaveRom);
+            _saveRomBtn = Ui.PrimaryItem(MkBtn("Save ROM… (Ctrl+R)", (s, e) => SaveRom(), "Rebuild the whole ROM image, with every edit applied, and save it (Ctrl+R)", UiIcons.SaveRom));
             _customizeBtn = MkBtn("Customize… (Ctrl+I)", (s, e) => OpenCustomize(), "BIOS customization: image swaps, color recolor, fonts (Ctrl+I)", UiIcons.Customize);
             _ucodeBtn = MkBtn("Microcode… (Ctrl+M)", (s, e) => OpenUcodeSwap(), "Swap CPU microcode in from another UEFI ROM (Ctrl+M)", UiIcons.Microcode);
         }
@@ -195,10 +196,10 @@ sealed partial class HiiEditorForm : Form
         bool has = _bar.Items.IndexOf(_saveRomBtn) >= 0;
         if (can && !has)
         {
-            int at = _bar.Items.IndexOf(_saveBlobBtn) + 1;
-            _bar.Items.Insert(at, _saveRomBtn);
-            _bar.Items.Insert(at + 1, _customizeBtn!);
-            _bar.Items.Insert(at + 2, _ucodeBtn!);
+            _bar.Items.Insert(_bar.Items.IndexOf(_exportBtn), _saveRomBtn);
+            int at = _bar.Items.IndexOf(_exportBtn) + 1;
+            _bar.Items.Insert(at, _customizeBtn!);
+            _bar.Items.Insert(at + 1, _ucodeBtn!);
         }
         else if (!can && has)
         {
@@ -352,8 +353,8 @@ sealed partial class HiiEditorForm : Form
             if (Owner is MainForm mf) mf.OpenRomFromEditor();
             else _statusLabel.Text = "Open ROM needs the FFS-tree window";
         }, "Open a BIOS image or a standalone HII blob (Ctrl+O)", UiIcons.OpenRom));
-        _saveBlobBtn = MkBtn("Save edited blob… (Ctrl+S)", (s, e) => SaveBlob(), "Write the edited blob (with all edits applied) to a .bin (Ctrl+S)", UiIcons.SaveBlob);
-        bar.Items.Add(_saveBlobBtn);
+        _exportBtn = MkExport();
+        bar.Items.Add(_exportBtn);
         _bar = bar;
         SyncRomButtons(); // ROM-scoped buttons (Save ROM / Customize) per this document's binding
         bar.Items.Add(new ToolStripSeparator());
@@ -484,6 +485,25 @@ sealed partial class HiiEditorForm : Form
         int r2 = _fields.Rows.Add("Double-click a value row to edit it (edits are undoable)", "", "", "", "");
         _fields.Rows[r2].DefaultCellStyle.ForeColor = Ui.Dim;
         _raw.Text = "(no raw bytes — select an item in the tree)";
+    }
+
+    // The parts of the ROM as separate files, for re-inserting with another tool.
+    ToolStripDropDownButton MkExport()
+    {
+        var b = new ToolStripDropDownButton("Export", UiIcons.SaveBlob)
+        { ImageScaling = ToolStripItemImageScaling.None, ToolTipText = "Save one edited part as a separate .bin file" };
+        ToolStripMenuItem Add(string text, string tip, Action run)
+        {
+            var it = new ToolStripMenuItem(text, null, (_, _) => run()) { ToolTipText = tip };
+            b.DropDownItems.Add(it);
+            return it;
+        }
+        Add("Edited blob… (Ctrl+S)", "The setup forms and strings, with all edits applied", SaveBlob);
+        var sd = Add("Setupdata…", "Access levels and default values", () => { if (_setupDoc != null) BrowserSaveDoc(_setupDoc, "setupdata.bin"); });
+        var am = Add("AMITSE…", "The top-level menu", () => { if (_amitseDoc != null) BrowserSaveDoc(_amitseDoc, "amitse.bin"); });
+        // LoadNew swaps the documents, so look at them each time the menu opens.
+        b.DropDownOpening += (_, _) => { sd.Enabled = _setupDoc != null; am.Enabled = _amitseDoc != null; };
+        return b;
     }
 
     static ToolStripButton MkBtn(string text, EventHandler h, string tip = "", Image? icon = null)
@@ -1195,7 +1215,7 @@ sealed partial class HiiEditorForm : Form
         }
         if (_img.Count > 0) note += $"; {_img.Count} image edit(s) NOT included (ROM save only)";
         int csd = _setupDoc?.Edits.Count ?? 0, cam = _amitseDoc?.Edits.Count ?? 0;
-        if (csd + cam > 0) note += $"; {csd} setupdata + {cam} AMITSE edit(s) NOT in this blob (separate sections — Ctrl+R writes them back into the ROM, or use Save setupdata…/Save AMITSE…)";
+        if (csd + cam > 0) note += $"; {csd} setupdata + {cam} AMITSE edit(s) NOT in this blob (separate sections — Ctrl+R writes them back into the ROM, or save them from the Export menu)";
         File.WriteAllBytes(dlg.FileName, outBytes);
         _statusLabel.Text = $"Saved {outBytes.Length:N0} bytes → {dlg.FileName} ({note}; re-insert via UEFITool)";
     }

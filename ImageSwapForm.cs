@@ -1,5 +1,6 @@
-// "Images" module of the Customize hub: lists the image slots, previews one, and swaps in the user's
-// image through the hub's ImageQueue.
+// The Customize window's content: lists the image slots and edits the selected one through the shared
+// ImageQueue. The user loads a replacement, moves the recolor sliders, or both; NEW IMAGE shows the
+// result and Apply queues it.
 using System.Drawing;
 using System.IO;
 
@@ -12,9 +13,7 @@ sealed class ImageSwapForm : Form
     readonly List<ImageSwap.Slot> _slots;
     Control? _embedHost;                               // set by CustomizeForm.EmbedIn -> Close() closes the hub
 
-    readonly ImageQueue _queue;                        // shared with the Recolor tab
-
-    public ImageSwap.Slot? CurrentSlot => SelSlot();
+    readonly ImageQueue _queue;
 
     // The image the user loaded for a slot
     sealed class Cand
@@ -22,22 +21,39 @@ sealed class ImageSwapForm : Form
         public byte[] Data = Array.Empty<byte>();
         public string Path = "";
         public Image? Img;
+        public bool Queued;                            // the queue has taken it over
     }
     readonly Dictionary<int, Cand> _cands = new();
+
+    // The picture the sliders work on
+    sealed class Src
+    {
+        public ImageSwap.Slot Slot = null!;
+        public byte[] Data = Array.Empty<byte>();
+        public Bitmap? Bmp;                            // read by the background work, under lock
+    }
+    Src? _src;
+    readonly Dictionary<ImageSwap.Slot, ColorRecolorPanel.Shift> _shifts = new();   // sliders of queued recolors
+    ImageSwap.Slot? _shown;                            // slot the sliders were last set for
+    Image? _made;                                      // preview made here, as opposed to a Cand's picture
+    int _pvGen;                                        // a preview with an older number is stale
+    readonly System.Windows.Forms.Timer _pvTimer = new() { Interval = 90 };   // waits for a slider to rest
 
     // UI
     readonly Ui.PaneHeader _hdr = new();
     readonly DataGridView _grid = new();
     readonly TextBox _filter = new();
-    readonly PictureBox _pvOrig = new(), _pvNew = new();
+    readonly Ui.PreviewBox _pvOrig = new(), _pvNew = new();
     readonly Label _infoOrig = new(), _infoNew = new();
+    readonly ColorRecolorPanel _sliders = new();
+    readonly ImageThumbs _thumbs;
     readonly ToolStripStatusLabel _status = new();
     readonly Button _bLoad = new(), _bApply = new(), _bClear = new(), _bSave = new(), _bClose = new();
 
     public ImageSwapForm(List<ImageSwap.Slot> slots, string srcDesc, ImageQueue queue, Action saveRom)
     {
         _slots = slots; _srcDesc = srcDesc; _queue = queue; _saveRom = saveRom;
-        Text = $"Image swap — {srcDesc}";
+        Text = $"Images — {srcDesc}";
         ClientSize = new Size(1280, 800);
         StartPosition = FormStartPosition.CenterParent;
         KeyPreview = true;
@@ -45,13 +61,23 @@ sealed class ImageSwapForm : Form
         MinimumSize = new Size(980, 620);
 
         BuildUi();
-        ImageQueue.FillGrid(_grid, _slots, withStream: true);
+        ImageQueue.FillGrid(_grid, _slots);
+        _thumbs = new ImageThumbs(_grid, queue);
         int nsec = _slots.Select(x => x.OwnSec).Distinct().Count();
         _hdr.Status = $"{_slots.Count:N0} image slot(s) in {nsec} section(s)";
         SetStatus(_slots.Count == 0 ? "No images found in this ROM."
-            : $"{_slots.Count:N0} image slots. Select a slot, load your image, then Apply — smaller pictures are padded and larger ones re-compressed to fit the slot's size budget; saves are written on ROM save.");
+            : $"{_slots.Count:N0} image slots. Select one, load your image or move the recolor sliders, then Apply. Save ROM writes the changes.");
+        _queue.SlotChanged += s => { if (ReferenceEquals(_src?.Slot, s)) _src = null; };
         _queue.Changed += QueueChanged;
+        _sliders.Changed += () => { _pvTimer.Stop(); _pvTimer.Start(); };
+        _pvTimer.Tick += (_, _) => { _pvTimer.Stop(); if (!_queue.Busy) ShowNew(); };
         SelectFirstRow();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { _pvTimer.Dispose(); _thumbs.Dispose(); }
+        base.Dispose(disposing);
     }
 
     // Hosted inside the Customize hub: shed the window chrome and route Close()
@@ -90,8 +116,8 @@ sealed class ImageSwapForm : Form
         var barLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Ui.Hair };
         bar.Controls.Add(barLine);
         Mk("Load Image…", _bLoad, () => LoadImageForSel(), false, 112);
-        Mk("Apply Swap", _bApply, () => ApplySwap(), true, 106);
-        Mk("Clear Swap", _bClear, () => ClearSwap(), false, 106);
+        Mk("Apply", _bApply, () => Apply(), true, 106);
+        Mk("Undo Edit", _bClear, () => UndoEdit(), false, 106);
         Mk("Save ROM…", _bSave, () => _saveRom(), false, 106);
         Mk("Close", _bClose, () => CloseSelf(), false, 88);
         _bLoad.SetBounds(12, 9, 112, 34);
@@ -170,7 +196,7 @@ sealed class ImageSwapForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 6,
+            RowCount = 8,
             BackColor = Ui.Panel,
             Padding = new Padding(10, 8, 10, 8),
         };
@@ -181,18 +207,22 @@ sealed class ImageSwapForm : Form
         tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));    // NEW header
         tlp.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));    // new preview
         tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 40f));    // new info
+        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));    // RECOLOR header
+        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, ColorRecolorPanel.FixedHeight));
         split.Panel2.Controls.Add(tlp);
 
         var hdrO = new Ui.PaneHeader { Title = "ORIGINAL", Accent = Ui.NodeBlue, Dock = DockStyle.Fill };
         var hdrN = new Ui.PaneHeader { Title = "NEW IMAGE", Accent = Ui.Accent2, Dock = DockStyle.Fill };
         tlp.Controls.Add(hdrO, 0, 0);
         tlp.Controls.Add(hdrN, 0, 3);
+        tlp.Controls.Add(new Ui.PaneHeader { Title = "RECOLOR", Accent = Ui.NodeWarn, Dock = DockStyle.Fill }, 0, 6);
+        _sliders.Dock = DockStyle.Fill;
+        _sliders.Margin = new Padding(0);
+        tlp.Controls.Add(_sliders, 0, 7);
 
         foreach (var pb in new[] { _pvOrig, _pvNew })
         {
             pb.Dock = DockStyle.Fill;
-            pb.SizeMode = PictureBoxSizeMode.Zoom;
-            pb.BackColor = Ui.Input;
         }
         tlp.Controls.Add(_pvOrig, 0, 1);
         tlp.Controls.Add(_pvNew, 0, 4);
@@ -219,7 +249,7 @@ sealed class ImageSwapForm : Form
 
         Load += (_, _) =>
         {
-            split.SplitterDistance = Math.Max(420, (int)(split.Width * 0.58));
+            split.SplitterDistance = Math.Max(420, (int)(split.Width * 0.62));
             LayoutBar();
             if (_grid.SelectedRows.Count == 0) SelectFirstRow();
         };
@@ -268,23 +298,97 @@ sealed class ImageSwapForm : Form
     void ShowSlot()
     {
         var s = SelSlot();
+        _pvOrig.Image?.Dispose();
+        _pvOrig.Image = null;
         if (s == null)
         {
-            _pvOrig.Image = _pvNew.Image = null;
-            _infoOrig.Text = _infoNew.Text = "";
+            _shown = null;
+            _pvGen++;
+            SetNew(null, false, "", Ui.Dim);
+            _infoOrig.Text = "";
+            _sliders.Active = false;
             return;
         }
-        _pvOrig.Image?.Dispose();
         _pvOrig.Image = ImageFromBytes(s.OriginalImageBytes());
         _infoOrig.Text = ImageQueue.Describe(s);
-
-        // The candidate keeps its picture for the next visit: detach it here, never dispose it.
-        _cands.TryGetValue(s.Idx, out var c);
-        _pvNew.Image = c?.Img;
-        _infoNew.Text = c != null ? DescribeCandidate(s, c)
-            : "no image loaded — double-click a row (or use Load Image…) to pick a file";
-        _infoNew.ForeColor = c != null ? Ui.Muted : Ui.Dim;
+        if (!ReferenceEquals(_shown, s)) SyncSliders(s);
+        ShowNew();
     }
+
+    // A queued recolor gets its sliders back, so that it can be adjusted; any other slot starts at zero.
+    void SyncSliders(ImageSwap.Slot s)
+    {
+        _shown = s;
+        _sliders.Value = _queue.For(s) is { Recolor: true } e && _shifts.TryGetValue(e.Slot, out var v) ? v
+            : new ColorRecolorPanel.Shift(0, 0, 0, _sliders.Value.KeepGrays);
+    }
+
+    // The image loaded for this slot, unless the queue already holds it.
+    Cand? Pending(ImageSwap.Slot s) =>
+        _cands.TryGetValue(s.Idx, out var c) && (!c.Queued || _queue.For(s) == null) ? c : null;
+
+    // The sliders work on the loaded image, else on the picture a queued recolor started from (so a second
+    // one doesn't stack), else on the slot's current image.
+    Src GetSrc(ImageSwap.Slot s)
+    {
+        if (_src != null && ReferenceEquals(_src.Slot, s)) return _src;
+        byte[] data = Pending(s) is { } c ? c.Data
+            : _queue.For(s) is { Recolor: true, Base: { } start } ? start : s.ImageBytes();
+        return _src = new Src { Slot = s, Data = data, Bmp = ColorRecolorPanel.Decode(data) };
+    }
+
+    void SetNew(Image? img, bool made, string info, Color color)
+    {
+        _pvNew.Image = img;
+        if (!ReferenceEquals(_made, img)) _made?.Dispose();     // a Cand keeps its picture: never dispose that one
+        _made = made ? img : null;
+        _infoNew.Text = info;
+        _infoNew.ForeColor = color;
+    }
+
+    // NEW IMAGE: the recolored picture while a slider is off zero, else the loaded or queued image. The
+    // recolor is encoded off the UI thread; _pvGen drops results that a newer change has replaced.
+    async void ShowNew()
+    {
+        var s = SelSlot();
+        if (s == null) return;
+        int gen = ++_pvGen;
+        var src = GetSrc(s);
+        _sliders.Active = src.Bmp != null && !_queue.Busy;
+        var v = _sliders.Value;
+        if (src.Bmp == null || v.IsZero)
+        {
+            if (Pending(s) is { } c) SetNew(c.Img, false, DescribeCandidate(s, c), Ui.Muted);
+            else if (_queue.For(s) is { } e)
+            {
+                byte[] now = s.ImageBytes();
+                SetNew(ImageFromBytes(now), true, $"{e.Desc} — {ImageSwap.DetectKind(now, 0)} {now.Length:N0} B, queued for Save ROM", Ui.Muted);
+            }
+            else SetNew(null, false, src.Bmp != null ? "no change yet — double-click a row to load an image, or move a slider below"
+                : "no change yet — double-click a row to load an image (this one cannot be decoded, so not recolored)", Ui.Dim);
+            return;
+        }
+        _infoNew.ForeColor = Ui.Dim;
+        try
+        {
+            var (pic, text) = await Task.Run(() =>
+            {
+                var (enc, note) = ColorRecolorPanel.Render(s, src.Data, src.Bmp, v, out var p);
+                if (enc == null) return (p, NoChange(v));
+                var kind = ImageSwap.DetectKind(enc, 0);
+                return (p, $"recolored: {kind} {enc.Length:N0} B\n{(note.Length > 0 ? note : ImageQueue.Plan(s, kind, enc.Length))}");
+            });
+            if (gen != _pvGen || IsDisposed) { pic.Dispose(); return; }
+            SetNew(pic, true, text, Ui.Muted);
+        }
+        catch (Exception ex)
+        {
+            if (gen == _pvGen && !IsDisposed) SetNew(null, false, "recolor failed: " + ex.Message, Ui.NodeRed);
+        }
+    }
+
+    static string NoChange(ColorRecolorPanel.Shift v) =>
+        "nothing would change" + (v.KeepGrays ? ": its colors are grays, which are protected" : "");
 
     static string DescribeCandidate(ImageSwap.Slot s, Cand c)
     {
@@ -301,7 +405,9 @@ sealed class ImageSwapForm : Form
         if (IsDisposed) return;
         _queue.RefreshStatus(_grid);
         SetBusy(_queue.Busy);
-        if (!_queue.Busy) ShowSlot();
+        if (_queue.Busy) return;
+        if (_src is { Bmp: null }) _src = null;     // may have been read in the middle of a swap
+        ShowSlot();
     }
 
     // ================= actions =================
@@ -331,13 +437,15 @@ sealed class ImageSwapForm : Form
             }
             if (_cands.TryGetValue(s.Idx, out var old))
             {
-                if (ReferenceEquals(_pvNew.Image, old.Img)) _pvNew.Image = null;
+                if (ReferenceEquals(_pvNew.Image, old.Img)) SetNew(null, false, "", Ui.Dim);
                 old.Img?.Dispose();
             }
             _cands[s.Idx] = c;
+            _src = null;
+            _sliders.Value = _sliders.Value with { Hue = 0, Sat = 0, Val = 0 };
             ShowSlot();
             if (_queue.For(s) != null)
-                SetStatus($"image loaded for slot {s.Idx} — an edit is already queued there; Apply Swap replaces it");
+                SetStatus($"image loaded for slot {s.Idx} — an edit is already queued there; Apply replaces it");
         }
         catch (Exception ex)
         {
@@ -348,42 +456,72 @@ sealed class ImageSwapForm : Form
         }
     }
 
-    async void ApplySwap()
+    async void Apply()
     {
         var s = SelSlot();
-        if (s == null) return;
-        if (!_cands.TryGetValue(s.Idx, out var c))
+        if (s == null || _queue.Busy) return;
+        var v = _sliders.Value;
+        var src = GetSrc(s);
+        var c = Pending(s);
+        bool recolor = !v.IsZero && src.Bmp != null;
+        if (!recolor && c == null)
         {
-            SetStatus("load an image first (double-click the row or use Load Image…)");
+            SetStatus($"slot {s.Idx}: nothing to apply — load an image or move a recolor slider first");
             return;
         }
-        if (_queue.Busy) return;
+        string what = recolor ? "recolor" : "swap";
         SetStatus($"slot {s.Idx}: working…");
         try
         {
-            var so = await _queue.ApplyAsync(s, () => c.Data, false, Path.GetFileName(c.Path), null,
-                msg => SetStatus($"slot {s.Idx}: {msg}"));
-            SetStatus($"slot {s.Idx}: {so.Note} | {so.Encodes} encode(s) | queued — save the ROM (Ctrl+R) to write it");
+            ImageSwap.SwapOut so;
+            string note = "";
+            if (recolor)
+            {
+                var bmp = src.Bmp!;
+                var (enc, lost) = await Task.Run(() =>
+                {
+                    var r = ColorRecolorPanel.Render(s, src.Data, bmp, v, out var pic);
+                    pic.Dispose();
+                    return r;
+                });
+                if (IsDisposed || _queue.Busy) return;
+                if (enc == null) { SetStatus($"slot {s.Idx}: {NoChange(v)}"); return; }
+                if (lost.Length > 0) note = $" ({lost})";
+                string desc = (c != null ? Path.GetFileName(c.Path) + ", " : "") + $"recolored ({v})";
+                so = await _queue.ApplyAsync(s, () => enc, true, desc, src.Data, Progress);
+                _shifts[s] = v;
+            }
+            else so = await _queue.ApplyAsync(s, () => c!.Data, false, Path.GetFileName(c!.Path), null, Progress);
+            if (c != null) c.Queued = true;
+            if (IsDisposed) return;
+            _src = null;
+            ShowSlot();
+            SetStatus($"slot {s.Idx}{note}: {so.Note} | {so.Encodes} encode(s) | queued — save the ROM (Ctrl+R) to write it");
         }
-        catch (Exception ex) { SetStatus($"slot {s.Idx}: swap FAILED — {ex.Message}"); }
+        catch (Exception ex) { SetStatus($"slot {s.Idx}: {what} FAILED — {ex.Message}"); }
+
+        void Progress(string msg) => SetStatus($"slot {s.Idx}: {msg}");
     }
 
-    async void ClearSwap()
+    async void UndoEdit()
     {
         var s = SelSlot();
         if (s == null || _queue.Busy) return;
         try
         {
-            SetStatus(await _queue.ClearAsync(s)
-                ? $"slot {s.Idx}: original image restored ({_queue.Count} edit(s) still queued)"
-                : $"slot {s.Idx}: no edit is queued there");
+            if (!await _queue.ClearAsync(s)) { SetStatus($"slot {s.Idx}: no edit is queued there"); return; }
+            if (IsDisposed) return;
+            SyncSliders(s);
+            ShowSlot();
+            SetStatus($"slot {s.Idx}: original image restored ({_queue.Count} edit(s) still queued)");
         }
-        catch (Exception ex) { SetStatus($"slot {s.Idx}: clear FAILED — {ex.Message}"); }
+        catch (Exception ex) { SetStatus($"slot {s.Idx}: undo FAILED — {ex.Message}"); }
     }
 
     void SetBusy(bool b)
     {
         _grid.Enabled = _filter.Enabled = !b;   // the swap rewrites data that selecting a row reads
+        if (b) _sliders.Active = false;        // ShowNew turns them back on
         _bLoad.Enabled = !b;
         _bApply.Enabled = !b;
         _bClear.Enabled = !b;
