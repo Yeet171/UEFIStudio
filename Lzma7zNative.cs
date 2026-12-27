@@ -2,22 +2,10 @@ using System.Runtime.InteropServices;
 
 namespace BiosEditor;
 
-/// <summary>
-/// P/Invoke bridge to the native lzma7zenc.dll: 7-Zip 26.02's one-shot
-/// LzmaEncode built /O2 /MT from diag/7zsrc-dl/C (source + build script:
-/// native/lzma7zenc/). Same encoder core the managed Lzma7zEnc is a port of,
-/// with the same one-shot data-size semantics (MemPrepare -> SetDataSize(srcLen)
-/// before MatchFinder_Create, so hashMask derives from min(srcLen, dict) exactly
-/// like the managed engine).
-///
-/// Speed (f4b 30.4 MB blob): native MT2 ~3.5 s vs managed MT ~4.6 s vs managed
-/// ST ~10 s. Output is byte-identical across engines (corpus 5 blobs x ST/MT2 +
-/// C-reference cross-checks + ROM ladders F4b/X670E).
-///
-/// Availability is probed once (static ctor): a missing/broken DLL sets
-/// Available=false and every caller silently runs the managed engine, so the
-/// feature degrades to pre-native behavior with zero code-path risk.
-/// </summary>
+/// <summary>P/Invoke bridge to lzma7zenc.dll: 7-Zip 26.02's one-shot LzmaEncode (source and build
+/// script in native/lzma7zenc/). Output is byte-identical to the managed Lzma7zEnc, and faster.
+/// Availability is probed once; if the DLL is missing or broken, callers use the managed
+/// engine.</summary>
 static class Lzma7zNative
 {
     const int kVersion = 260201;
@@ -51,12 +39,8 @@ static class Lzma7zNative
         }
     }
 
-    /// <summary>
-    /// Native one-shot encode of src[0..srcLen). Returns false when the DLL is
-    /// unavailable or the encoder errors — the caller then runs the managed
-    /// engine. dst is capacity-sized (dstLen bytes valid); one headroom retry
-    /// covers the practically-unreachable OUTPUT_EOF case.
-    /// </summary>
+    /// <summary>Encode src[0..srcLen). False when the DLL is unavailable or errors. One retry with more
+    /// headroom covers OUTPUT_EOF.</summary>
     public static bool TryEncode(byte[] src, uint srcLen, int lc, int lp, int pb, uint dictSize,
         int numThreads, bool writeEndMark, out byte[] dst, out uint dstLen)
     {

@@ -1,11 +1,5 @@
-// UiIcons.cs — 16×16 line-icon set for the toolbars (modern flat style).
-//
-// Every icon is drawn with GDI+ on a 32×32 canvas (2× supersample, 1.3px-equivalent
-// strokes in 16-space) and downsampled with HighQualityBicubic — that is what keeps
-// hand-drawn vector icons crisp instead of jaggy at toolbar size. One consistent
-// ink color + stroke width across the set; geometry stays simple/gauged so the
-// glyphs read at 16px (folder, download, chip, sliders, undo, scan, doc, panel).
-// Bitmaps are cached statics (app-lifetime, no per-button copies needed).
+// 16×16 toolbar line icons, drawn with GDI+ at 32×32 and downsampled (HighQualityBicubic) to stay
+// crisp. One ink color and stroke width; bitmaps are cached for the app's lifetime.
 using System.Drawing;
 using System.Drawing.Drawing2D;
 

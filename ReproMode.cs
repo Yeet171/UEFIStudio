@@ -1,27 +1,11 @@
-// ReproMode.cs — headless reproduction of a GUI rename + Save ROM session (--reproedit).
-//
-//   UEFIStudio.exe --reproedit <rom> --off=<blobOff> --text=<newText> [--sec=0xOFF] [--cmp=<rom>] [--out=dir]
-//
-// Target = --sec, else the largest decoded LZMA section (same override as
-// RomSaveMode/RenameMode; E7A70/XAPEX setup blobs need it explicitly).
-//
-// Mimics exactly what HiiEditorForm does on a ROM load + Ctrl+R:
-//   1. FfWalker scan, largest decoded LZMA section = target (same as AutoBind's
-//      decBlobs[0] for boards with a single big compressed FV).
-//   2. Carve the Setup file (GUID 899407D7) out of the decoded blob using the SAME
-//      triple validation as AutoBind.ScanDecoded (known file type, size fits,
-//      State == 0xF8, LARGE_FILE attr bit -> 32-byte header). First valid hit wins.
-//      No hit (container-class blob: [u32][PE32], no FFS headers - E7A70IMS/XAPEX)
-//      -> carve = entire decoded blob (decOff=0), same fallback as RomSaveMode.
-//   3. Apply a Mode-A style same-size UCS-2 rewrite at --off (blob coordinates):
-//      the new text is space-padded to the old slot size (shorter text) or must fit
-//      (no growth — Mode B compaction is out of scope here).
-//   4. RomWriter.Rebuild(rom, secOff, carve, decOff, evs: []) — evs is empty because
-//      on the edited reference ROM the splices DeriveSplices produced were net-zero
-//      (decoded blob diff was exactly the edited bytes).
-//   5. Write <stem>.repro.ROM to --out and, with --cmp, byte-diff against the
-//      reference ROM (md5 + first/last/count) to answer "does the current build
-//      reproduce this ROM?".
+// Headless reproduction of a GUI rename + Save ROM.
+//   UEFIStudio.exe --reproedit <rom> --off=<blobOff> --text=<newText> [--sec=0xOFF] [--cmp=<rom>]
+//   [--out=dir]
+// Target = --sec, else the largest decoded LZMA section (E7A70/XAPEX need --sec).
+// Carves the Setup file (GUID 899407D7) with the same checks as AutoBind.ScanDecoded, or the entire
+// blob if there is none. Writes the new text at --off (blob coordinates), space-padded to the old
+// slot; growth is not supported. Rebuilds with no splices and writes <stem>.repro.ROM; --cmp
+// byte-diffs it against a reference ROM.
 using System.Security.Cryptography;
 
 namespace BiosEditor;
@@ -92,11 +76,8 @@ static class ReproMode
             }
             if (decOff < 0)
             {
-                // Container-class fallback (E7A70IMS/XAPEX): the [u32][PE32] blob carries no
-                // FFS file headers, so the Setup GUID scan finds nothing. The entire blob is
-                // the carve frame - same fallback as RomSaveMode/RenameMode/GUI AutoBind.
-                // ReproMode is byte-level (--off is in blob coordinates), so no HII structure
-                // is required for this to be meaningful.
+                // Container-class blob: no FFS headers, so the entire blob is the carve. This mode is
+                // byte-level and needs no HII structure.
                 decOff = 0; carveLen = decoded.Length;
                 Console.WriteLine("   no valid Setup file in decoded blob - container-class: carve = entire blob");
             }

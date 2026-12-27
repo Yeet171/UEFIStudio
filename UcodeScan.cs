@@ -1,36 +1,15 @@
-// UcodeScan.cs — CPU microcode detection & inventory (the --ucodelist standing QC pass).
-//
-//   UEFIStudio.exe --ucodelist <rom> [--dumpdir=dir] [--hint]
-//
-// Intel update header (SDM Vol.3A; 48-byte header + word payload):
-//   +0x00 HeaderVersion(1B) +0x01 UpdateRevision(1B) +0x02 Date(2B)
-//   +0x04 ProcessorSignature(4B, CPUID sig)          +0x08 Checksum(4B)
-//   +0x0C LoaderRevision(4B)                         +0x10 ProcessorFlags(4B)
-//   +0x14 DataStart(4B; payload offset from header start, canonically 0x30)
-//   +0x18 DataSize(4B)  +0x1C TotalSize(4B)  +0x20 Reserved(16B)
-// The Checksum field validates as: the sum of EVERY u32 word over the whole update
-// equals 0 (mod 2^32) — a 2^-32 filter that makes a sliding byte-offset scan safe.
-// Two acceptance tiers: STRICT (DataStart == 0x30) and LOOSE (any 4-aligned DataStart
-// in [0x30, 0x4000]); DataSize is reported, not gated (padded blobs disagree - see Accept).
-//
-// 2023+ "extended" containers are NOT accepted by either tier yet: linux-firmware's own
-// intel-ucode files put the sig at +0x0C (not +0x04), a container marker u32==1 at +0x00,
-// and size-like fields at +0x1C/+0x20 with total-0x30 == data-size (pinned empirically on
-// tag microcode-20261110: 06-bd-01 [0x1C]=0x13FD0 [0x20]=0x14000=file size, whole-file
-// u32 sum == 0). --hint lists plausible-but-REJECTED sig sites (sig at +0x04 AND at +0x0C)
-// with hexdump context, over decoded payloads and raw regions alike, so the in-ROM ext
-// layout can be pinned from data instead of guesswork.
-//
-// Coverage rationale: a raw-byte probe of 5 catalog ROMs (ASUS/ASRock/Gigabyte/MSI Z890 +
-// ASUS Z490) found ZERO classic hits in raw ROM bytes — microcode hides inside decoded
-// section payloads or in file bodies the walker cannot section-parse (RAW-file bodies,
-// PE32 module data). So:
-//   1. every decoded section payload is scanned in blob coordinates, attributed to the
-//      inner FV file when WalkInnerFv resolves it;
-//   2. the raw ROM is scanned outside every decoded section's source range, attributed to
-//      the innermost vol/file/section.
-// Overlapping hits: the first (outermost) wins; a raw hit inside a decoded section's
-// source range is dropped (the payload scan owns those bytes).
+// CPU microcode detection and inventory.
+// UEFIStudio.exe --ucodelist <rom> [--dumpdir=dir] [--hint]
+// Intel update header (SDM Vol.3A, 48 bytes):
+// +0x00 HeaderVersion(1B) +0x01 UpdateRevision(1B) +0x02 Date(2B) +0x04 ProcessorSignature(4B)
+// +0x08 Checksum(4B) +0x0C LoaderRevision(4B) +0x10 ProcessorFlags(4B)
+// +0x14 DataStart(4B, canonically 0x30) +0x18 DataSize(4B) +0x1C TotalSize(4B) +0x20 Reserved(16B)
+// The u32 sum over the whole update is 0, which makes a sliding byte-offset scan safe. Tiers and the
+// newer EXT container format are described at TryAccept.
+// --hint lists plausible but REJECTED sig sites with hexdump context.
+// Microcode often hides in decoded payloads or in file bodies the walker cannot parse, so scan every
+// decoded section payload (blob coordinates) and then the raw ROM outside those sections' source
+// ranges. Overlapping hits: the outermost wins.
 namespace BiosEditor;
 
 static class UcodeScan
@@ -64,9 +43,8 @@ static class UcodeScan
         public uint[] Sigs = Array.Empty<uint>(); // ext sig-table entries (+0x54..hdr); empty
                                                   // when hdr <= 0x54 (single-sig container)
 
-        // CPUID-sig decode per the intel-ucode README: display family = base family
-        // (+ extended family when base == 0xF); display model = (extModel << 4) | model;
-        // directory-style tag "fam-model-step" matches linux-firmware's file names.
+        // CPUID sig decode: family = base (+ extended when base == 0xF); model = (extModel << 4) |
+        // model. The "fam-model-step" tag matches linux-firmware's file names.
         public string SigTag
         {
             get
@@ -95,33 +73,21 @@ static class UcodeScan
 
     enum Fmt { None, Classic, Loose, Ext }
 
-    // EXT container format (linux-firmware intel-ucode style, pinned empirically on the
-    // ASUS Z490 CAP container chain @0x091400..0x135800 - 7 contiguous CML containers -
-    // and on reference tag microcode-20261110):
-    //   +0x00 marker u32 == 1            +0x04 count u32 (embedded-update count)
-    //   +0x08 date u32 BCD [yy_lo][yy_hi][dd][mm]
-    //   +0x0C ProcessorSignature         +0x10 checksum (complement; whole-container sum == 0)
-    //   +0x14 = 1                        +0x18 flags u32 (0x22 on the CML containers)
-    //   +0x1C DataSize                  +0x20 TotalSize (4-aligned, covers the container)
-    //   +0x30..0x57 sub-header mirror: +0x3C count, +0x44 revision u32, +0x48 date,
-    //   +0x50 = 1, +0x54 sig repeated
-    // hdr = tot - DataSize is the header+sig-table size and comes in TWO variants:
-    //   - hdr = 0x30 (Z490-family / reference tag): sub-header INSIDE DataSize, single-sig
-    //     container (sig exactly twice: +0x0C and +0x54).
-    //   - hdr = 0x5C / 0x8C / ... (ASRock Z690+): multi-sig container - explicit sig table
-    //     of u32 sigs at +0x54..hdr OUTSIDE DataSize (e.g. one container carrying
-    //     {0x90672, 0x90675, 0xB06F2, 0xB06F5, 0xB06F6, 0xB06F7}); inter-entry fields
-    //     (counts, per-entry flag bytes) are dropped by the plausible-sig filter.
-    // Interior after the header is a dense word array (no nested classic headers) - the
-    // container is the atomic swap unit; swap matching must consider the FULL sig table,
-    // not just +0x0C (a single-sig reference file cannot 1:1 replace a multi-sig
-    // container without dropping the other sigs' updates).
-    //
-    // Acceptance gates shared by the scan and the hint pass: EXT (above), else STRICT
-    // (DataStart == 0x30) / LOOSE (4-aligned DataStart in [0x30, 0x4000]) classic, all
-    // requiring a sane TotalSize and the whole-update u32 checksum == 0 (a 2^-32 filter;
-    // ~0.01 expected false positives over a whole image). Classic DataSize (+0x18) is
-    // deliberately NOT gated: vendors pad payloads and may keep the true smaller DataSize.
+    // EXT container format (linux-firmware intel-ucode style):
+    // +0x00 marker u32 == 1, +0x04 count u32, +0x08 date BCD [yy_lo][yy_hi][dd][mm], +0x0C
+    // ProcessorSignature
+    // +0x10 checksum (whole-container u32 sum == 0), +0x14 = 1, +0x18 flags, +0x1C DataSize, +0x20
+    // TotalSize
+    // +0x30..0x57 sub-header: +0x3C count, +0x44 revision u32, +0x48 date, +0x50 = 1, +0x54 sig
+    // repeated
+    // hdr = TotalSize - DataSize has two variants:
+    // - 0x30: single-sig, sub-header INSIDE DataSize.
+    // - 0x5C / 0x8C / ... (ASRock Z690+): multi-sig, u32 sig table at +0x54..hdr OUTSIDE DataSize.
+    // The container is the atomic swap unit; matching must consider the FULL sig table, or a
+    // single-sig source would drop the other sigs' updates.
+    // Acceptance: EXT, else classic STRICT (DataStart == 0x30) / LOOSE (4-aligned DataStart in [0x30,
+    // 0x4000]); all need a sane TotalSize and a zero u32 sum. Classic DataSize is NOT gated: vendors
+    // pad payloads and keep the smaller size.
     static Fmt TryAccept(byte[] d, int o, int hi, out int tot, out uint sum, out int hdr)
     {
         tot = 0; sum = 0; hdr = 0;
@@ -130,14 +96,8 @@ static class UcodeScan
             int t = (int)Le32(d, o + 0x20);
             int dsz = (int)Le32(d, o + 0x1C);
             int hd = t - dsz;
-            // hdr = tot - DataSize = header+sig-table size. TWO variants observed:
-            //  - 0x30 on the Z490-family / reference-tag format (sub-header lives INSIDE
-            //    DataSize, sig repeat at +0x54 is data);
-            //  - 0x5C / 0x8C / ... on ASRock Z690+ (multi-sig container: explicit sig
-            //    table at +0x54..hdr OUTSIDE DataSize; e.g. one container carrying
-            //    {0x90672,0x90675,0xB06F2,0xB06F5,0xB06F6,0xB06F7}).
-            // Range-gated, not exact equality (the old dsz==tot-0x30 gate rejected the
-            // whole ASRock Z690/Z790 fleet - 0 hits despite marker/sig/sum all passing).
+            // hdr = tot - DataSize, range-gated rather than == 0x30: ASRock Z690+ multi-sig containers
+            // use 0x5C / 0x8C / ... (see above).
             if (t >= 0x100 && t <= 0x100000 && (t & 3) == 0 && o + t <= hi
                 && dsz >= 0x40 && hd >= 0x30 && hd <= 0x400)
             {
@@ -171,9 +131,8 @@ static class UcodeScan
         return $"{Bd(b1)}{Bd(b0):00}-{Bd(b3):00}-{Bd(b2):00}";
     }
 
-    // Programmatic scan API (the --ucodelist report AND the --ucodeswap source scan share
-    // this core). Returns deduped, RomOff-sorted hits plus the region/skip tables the
-    // --hint pass needs and the walker for host attribution.
+    // Scan API shared by --ucodelist and --ucodeswap: deduped, RomOff-sorted hits, the region/skip
+    // tables --hint needs, and the walker for host attribution.
     public sealed class ScanOut
     {
         public List<Hit> Hits = new();
@@ -198,9 +157,8 @@ static class UcodeScan
                 foreach (var s in f.Sections)
                 {
                     if (s.Decoded == null || !seenSec.Add(s.Off)) continue;
-                    // DataOffset = payload offset from the SECTION start (type-0x01: hdr+5,
-                    // type-0x02: header u16). FV_IMAGE sections have Decoded==null and are
-                    // skipped - their bytes belong to the embedded vol, walked separately.
+                    // DataOffset is from the SECTION start. FV_IMAGE sections have Decoded==null and
+                    // are skipped: their embedded vol is walked separately.
                     int pay = s.Off + s.DataOffset;
                     so.SrcSkip.Add((pay, (int)Math.Min((long)s.Off + s.Size, rom.Length)));
                     so.Regions.Add((s.Decoded, pay, 0, s.Decoded.Length, false));
@@ -344,9 +302,8 @@ static class UcodeScan
                 h.ExtFlags = Le32(d, o + 0x18);
                 h.ExtRev = tot >= 0x48 ? Le32(d, o + 0x44) : 0;
                 h.Hdr = hdr;
-                // Sig table: u32s from +0x54 up to the data start (hdr), plausible-sig
-                // filter drops the inter-entry fields (counts, per-entry flag bytes).
-                // hdr <= 0x54 (Z490-family/reference): no table -> single-sig container.
+                // Sig table: u32s from +0x54 to hdr; the plausible-sig filter drops inter-entry
+                // fields. hdr <= 0x54: no table, single-sig.
                 var tbl = new List<uint>();
                 for (int k = o + 0x54; k + 4 <= o + hdr; k += 4)
                 {
@@ -370,9 +327,8 @@ static class UcodeScan
         }
     }
 
-    // --hint: sig-plausible sites the acceptance tiers REJECTED, at +0x04 (classic slot)
-    // and +0x0C (ext-container slot), over decoded payloads and raw regions alike, capped
-    // so the report stays readable.
+    // --hint: sig-plausible sites the tiers REJECTED, at +0x04 (classic) and +0x0C (ext), over decoded
+    // payloads and raw regions, capped.
     static void HintScan(List<(int Lo, int Hi)> srcSkip, List<(byte[] D, int RomBase, int Lo, int Hi, bool Raw)> regions)
     {
         const int CAP = 20;
@@ -413,9 +369,8 @@ static class UcodeScan
         if (s == 0) return false;
         int fam = (int)((s >> 8) & 0xF);
         if (fam != 6 && fam != 0xF) return false;
-        // Bits 31:28 and 23:20 are reserved-zero on real Intel sigs; fam-0xF parts keep
-        // extFam in bits 27:20 (<= 0xF). Anything with high-byte garbage (ASCII text,
-        // JPEG tables) dies here.
+        // Bits 31:28 and 23:20 are reserved-zero on real Intel sigs; this rejects ASCII text and JPEG
+        // tables.
         return (s & 0xF0000000) == 0 && ((s >> 20) & 0xF0) == 0;
     }
 

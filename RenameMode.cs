@@ -1,30 +1,15 @@
-// RenameMode.cs — headless self-test for string renaming (--rename).
-//
+// Headless self-test for string renaming.
 //   UEFIStudio.exe --rename <rom> [--sec=0xOFF] [--k=N] [--out=dir] [--pkginfo] [--showstr=<sub>]
-//
-// Target = --sec, else the largest decoded LZMA section. E7A70/XAPEX: the largest
-// decoded section is the big PE32 blob (0 form pkgs); the HII setup blob needs an
-// explicit --sec (E7A70 0x32F5E8, XAPEX 0x39FBA8). Container-class fallback: a blob
-// with no inner FV at +0x10 but string/form packages carves the ENTIRE blob (same
-// pattern as RomSaveMode/GUI AutoBind).
-//
-// Inner-payload substitution (ASRock Z17EX47.51 class): the Setup file's IFR can hide
-// entirely behind a GUID-defined AMI-LZMA section inside the file, so the raw carve
-// carries no HII content (0 string/form packages). When that happens the decoded
-// payload becomes the carve (RomWriter.TrySubstitute) and R4 reassembles the file
-// around the re-encoded stream (RomWriter.RebuildPayload). Boards whose raw carve
-// scans non-empty never substitute, and zero-change rebuilds keep the verbatim path.
-//
-// Probe phase prints per-package parse stats (block types, parse stop vs region end,
-// slot distribution) so the compaction slack is visible; the ladder then validates:
-//   R1 slot rewrite (shrink): map/layout/model invariance outside the edited id,
-//      exact space-padded display, byte-exact outside the edit region.
-//   R2 package compaction (grow): same, plus exact new text (no padding) and the
-//      zero-filled tail; growth budget is the package's invisible tail.
-//   R3 undo: LIFO prev restore -> work byte-identical to the baseline carve, maps
-//      exactly baseline.
-//   R4 ROM rebuild: renames + optional K splices -> decode == Materialize, re-carved
-//      Setup re-parses to the expected strings/counts/names; saved ROM written to --out.
+// Target = --sec, else the largest decoded LZMA section (E7A70/XAPEX need --sec: 0x32F5E8 / 0x39FBA8).
+// With no inner FV at +0x10, the ENTIRE blob is the carve.
+// If the Setup file hides its IFR in an inner AMI-LZMA section, the decoded payload becomes the carve
+// (RomWriter.TrySubstitute) and R4 reassembles the file (RebuildPayload).
+// After the per-package probe:
+// R1 slot rewrite (shrink): nothing changes outside the edit; exact space-padded text.
+// R2 package compaction (grow): same, with exact unpadded text and a zero-filled tail.
+// R3 undo: byte-identical to the baseline carve.
+// R4 ROM rebuild: renames + optional K splices; decode == Materialize and Setup re-parses to the
+// expected strings. Saved to --out.
 namespace BiosEditor;
 
 static class RenameMode
@@ -89,11 +74,8 @@ static class RenameMode
                 carve = new byte[carveLen];
                 Array.Copy(decoded, carveOff, carve, 0, carveLen);
                 Console.WriteLine($"   target sec 0x{tsec.Off:X8} decoded {decoded.Length:N0} B; Setup carve @0x{carveOff:X8} ({carveLen:N0} B)");
-                // Inner-payload substitution (Z17EX47.51 class): the raw carve can be pure
-                // LZMA noise - the entire IFR hides behind a GUID-defined AMI-LZMA section
-                // inside the Setup file, so the raw scans record 0 string/form packages.
-                // Carve the decoded payload instead (Z17EX: 6 pkgs, 153 forms) and remember
-                // the file geometry so R4 can reassemble the file around the new stream.
+                // Inner-payload substitution: the raw carve has 0 string/form packages, so carve the
+                // decoded payload and remember the file geometry for R4.
                 if (HiiScan.ScanStrings(carve).Count == 0 && HiiScan.ScanForms(carve).Count == 0)
                 {
                     var sub = RomWriter.TrySubstitute(decoded, setupF, ivol0!);
@@ -105,10 +87,8 @@ static class RenameMode
             }
             else if (HiiScan.ScanStrings(decoded).Count > 0 || HiiScan.ScanForms(decoded).Count > 0)
             {
-                // Container-class (E7A70IMS/XAPEX): [u32][PE32] blob, no inner FV at +0x10.
-                // The entire blob becomes the carve - same fallback as RomSaveMode/GUI AutoBind.
-                // Rename operates on STRING packages (R1/R2 pick string slots), so strings
-                // alone qualify; forms are optional (0 forms -> 0 supps -> K=0 splices).
+                // Container-class blob ([u32][PE32], no inner FV at +0x10): the entire blob is the
+                // carve. Strings alone qualify; forms are optional.
                 carveOff = 0; carveLen = decoded.Length;
                 carve = (byte[])decoded.Clone();
                 Console.WriteLine($"   target sec 0x{tsec.Off:X8} decoded {decoded.Length:N0} B; no inner FV - container-class carve = entire blob");
@@ -174,9 +154,8 @@ static class RenameMode
                     if ((i < plan.Off || i >= end) && work[i] != carve[i]) diffs++;
                 Ck($"{label}: bytes outside region unchanged", diffs == 0, $"{diffs} differing byte(s)");
             }
-            // Full-blob rescan must agree with the refreshed state: package
-            // count/offsets/lengths, per-pkg maps (= baseline + overrides), per-pkg
-            // loc counts, form packages, and the rebuilt model (forms/questions/sups).
+            // A full rescan must agree with the refreshed state: packages, maps (= baseline +
+            // overrides), loc counts and the rebuilt model.
             void VerifyMaps(string label, Dictionary<int, (ushort Id, string Text)>? overrides)
             {
                 var rescan = HiiScan.ScanStrings(work);
@@ -221,13 +200,9 @@ static class RenameMode
             Console.WriteLine();
             Console.WriteLine("== R1: slot rewrite (6 chars shorter, same slot) ==");
             (int Pkg, ushort Id, string Old)? pick1 = null;
-            // Two-pass pick: pass 0 prefers strings whose id the baseline merged resolver
-            // (en-first first-wins) maps to exactly this package's text. Multi-pack ROMs
-            // reuse ids across packages; renaming a SHADOWED id is invisible to the
-            // resolver and fails R4 "renamed strings resolve" even though the slot
-            // rewrite is byte-correct (Z77EXT43.00 / Z97Ex42.60A / Z77D3H.F22 /
-            // Z97HD3.10c, 2026-12-20 BIOSES sweep). Pass 1 falls back to the old
-            // unconditional pick for ROMs with no winner-qualified string.
+            // Pass 0 prefers strings whose id the merged resolver maps to this package's text; a
+            // SHADOWED id fails R4's "renamed strings resolve" even when the rewrite is correct. Pass
+            // 1 takes any string.
             for (int pass = 0; pass < 2 && pick1 == null; pass++)
                 for (int pi = 0; pi < strs0.Count && pick1 == null; pi++)
                     foreach (var id in strs0[pi].Locs.Keys.OrderBy(x => x))
@@ -371,10 +346,9 @@ static class RenameMode
             var sw4 = System.Diagnostics.Stopwatch.StartNew();
             if (subCtx != null)
             {
-                // Substitution mode: splices live in PAYLOAD coordinates - materialize against
-                // work directly and let RebuildPayload re-encode the payload and reassemble the
-                // Setup file around the new stream (net-delta-zero keeps the payload length
-                // invariant, so package offsets survive for the re-carve checks below).
+                // Substitution mode: splices use PAYLOAD coordinates, so materialize on work directly;
+                // RebuildPayload reassembles the Setup file. A zero net delta keeps package offsets
+                // valid for the re-carve checks.
                 var (pm4, w4a) = Splicer.Materialize(work, evs4);
                 warn4 = w4a;
                 Ck("R4: splice net delta zero", pm4.Length == work.Length, $"{pm4.Length:N0} vs {work.Length:N0}");

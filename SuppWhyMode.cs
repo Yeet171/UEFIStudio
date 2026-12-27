@@ -1,22 +1,12 @@
-// SuppWhyMode.cs — headless verification of the readable suppression conditions
-// (UEFIStudio.exe --suppwhy <ifrblob|rom>).
-//
-//   UEFIStudio.exe --suppwhy <file> [--verbose]
-//
-// <file> is either a full ROM (AutoBind pipeline — the exact GUI path) or a bare
-// IFR blob (HiiScan best-effort). Every suppression in the browser model gets its
-// condition rendered by SuppWhy.Describe; the gates are universal self-consistency
-// checks (no per-board ground truth needed):
-//   1. rendered == total suppressions (zero unparsed)
-//   2. start cross-check: for every scoped/bare condition, the op AFTER the condition's
-//      closing End must sit at exactly BSupp.Start (the DetermineSuppStart result) —
-//      two independent walks agreeing on every suppression
-//   3. zero ops outside the arity table
-// Census output (head histogram, condition-length histogram, question-reference stats,
-// unknown-op list) is the evidence the 97-board sweep uses to correct the arity table.
-//
-// exit 0 = PASS   2 = gate FAIL   3 = unsupported (no bind / no form packages)
-// exit 1 = usage  4 = exception
+// Headless check of the readable suppression conditions.
+// UEFIStudio.exe --suppwhy <file> [--verbose]
+// <file> = full ROM (same AutoBind path as the GUI) or a bare IFR blob. Gates:
+// 1. every suppression rendered
+// 2. the op after each condition's closing End sits exactly at BSupp.Start (two independent walks
+// agree)
+// 3. zero ops outside the arity table
+// Also prints a census (heads, lengths, question refs, unknown ops).
+// exit 0 = PASS, 1 = usage, 2 = gate FAIL, 3 = unsupported (no bind / no form packages), 4 = exception
 using System.Text;
 
 namespace BiosEditor;

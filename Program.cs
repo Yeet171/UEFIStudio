@@ -8,31 +8,18 @@ static class Program
     // decoded reference = C:\ai\uefitool\lzma_out\dec_010900A8.bin (33,030,160 bytes)
     const int DefaultSelfTestSec = 0x10900A8;
 
-    /// <summary>
-    ///  The main entry point for the application.
-    /// </summary>
     [STAThread]
     static void Main(string[] args)
     {
-        // To customize application configuration such as set high DPI settings or default font,
-        // see https://aka.ms/applicationconfiguration.
-        // NOTE: Initialize() must come FIRST — it calls SetCompatibleTextRenderingDefault,
-        // which throws if any window was created before it. SetColorMode(Dark) creates the
-        // hidden theme-tracking window internally, so calling it before Initialize() made
-        // every headless mode (--selftest/--imglist/...) crash at startup.
+        // Initialize() must come FIRST: it calls SetCompatibleTextRenderingDefault, which throws once
+        // any window exists, and SetColorMode(Dark) creates a hidden one.
         ApplicationConfiguration.Initialize();
-        // OS-themed controls (scrollbars, dialogs, tooltips, menus) must opt into dark
-        // before the first window is created; must precede any form construction.
-        // .NET 10 native API — drives uxtheme SetPreferredAppMode(ForceDark) internally
-        // and themes every window. The manual uxtheme ordinal recipe did NOT work on
-        // Win11 24H2 (scrollbars stayed light); SetColorMode is the supported path.
+        // Dark OS controls: must be set before the first window. The manual uxtheme ordinal recipe
+        // does NOT work on Win11 24H2.
         Application.SetColorMode(SystemColorMode.Dark);
 
-        // --mt N (anywhere in args): match-finder thread count for every Lzma7zEnc
-        // save/swap/encrt encode (byte-identical at any count; see Lzma7zEnc.MtThreads).
-        // --engine=cs|native (anywhere): force the managed encoder or require the
-        // native lzma7zenc.dll engine (default: native when the DLL loads). Both are
-        // not mode flags — modes dispatch on args[0] below — so they are consumed here.
+        // --mt N and --engine=cs|native may appear anywhere in args. They are not mode flags (modes
+        // dispatch on args[0]), so they are consumed here.
         for (int i = 0; i < args.Length; i++)
         {
             if (i + 1 < args.Length && args[i] == "--mt" && int.TryParse(args[i + 1], out int mtN) && mtN >= 1)
@@ -120,6 +107,16 @@ static class Program
             Environment.Exit(CapsMode.Run(args));
         }
 
+        if (args.Length > 0 && args[0] == "--dramvolt")
+        {
+            Environment.Exit(DramVoltMode.Run(args));
+        }
+
+        if (args.Length > 0 && args[0] == "--ocreport")
+        {
+            Environment.Exit(OcReportMode.Run(args));
+        }
+
         if (args.Length > 0 && args[0] == "--patchrom")
         {
             Environment.Exit(PatchRomMode.Run(args));
@@ -145,6 +142,16 @@ static class Program
             Environment.Exit(UcodeSwap.Run(args));
         }
 
+        if (args.Length > 0 && args[0] == "--agesalist")
+        {
+            Environment.Exit(AgesaSwap.ListRun(args));
+        }
+
+        if (args.Length > 0 && args[0] == "--agesaswap")
+        {
+            Environment.Exit(AgesaSwap.Run(args));
+        }
+
         if (args.Length > 0 && args[0] == "--guitree")
         {
             Environment.Exit(GuiTreeMode.Run(args));
@@ -154,12 +161,9 @@ static class Program
         string? auto = args.Length > 0 && !args[0].StartsWith("--") ? args[0] : null;
         if (auto != null)
         {
-            // Startup ROM: MainForm begins hidden (its ctor force-creates the handle
-            // and queues the load) so the FFS-tree window never flashes; the
-            // auto-opened HII editor becomes the only visible window. Bare run loop —
-            // nothing is force-shown. Exits when the hidden MainForm closes (wired
-            // from the editor's FormClosed), or the tree shows itself when no HII
-            // browser could be opened / the load failed.
+            // Startup ROM: MainForm begins hidden, so the tree never flashes. The bare run loop exits
+            // when the hidden MainForm closes with the editor; MainForm shows itself if no editor
+            // opens.
             var mf = new MainForm(auto);
             mf.FormClosed += (_, _) => Application.Exit();
             Application.Run();
@@ -171,8 +175,7 @@ static class Program
     }
 
     // UEFIStudio.exe --selftest <rom> <outBin> [refBin] [--sec=0xOFFSET]
-    // Decodes one LZMA-compressed FFS section from the ROM, writes the decoded
-    // bytes to outBin, and (if refBin is given) compares byte-for-byte.
+    // Decodes one LZMA-compressed FFS section to outBin; compares with refBin if given.
     static int SelfTest(string[] args)
     {
         try
@@ -194,10 +197,8 @@ static class Program
             byte[] dec;
             if (!secGiven && (sec + 4 > rom.Length || rom[sec + 3] != 2))
             {
-                // The built-in default offset was calibrated on the Z890 dev ROM; on any other
-                // board it can land outside the image or on non-header bytes. Auto-pick the
-                // largest decoded LZMA section (the --romsave preference) instead of failing
-                // opaquely on an offset that only exists on the calibration board.
+                // The default offset only fits the Z890 dev ROM; on other boards pick the largest
+                // decoded LZMA section.
                 Console.WriteLine($"note: default section 0x{sec:X} is not a compressed section on this ROM ({rom.Length:N0} bytes) - auto-picking the largest decoded LZMA section");
                 var w = new FfWalker(rom);
                 w.ScanImage(Array.Empty<int>());
@@ -280,8 +281,8 @@ static class Program
     }
 
     // UEFIStudio.exe --walk <rom> [refBin]
-    // Full-image FfWalker run, validated against the known HITS offsets and the
-    // validated LZMA section 0x10900A8 (refBin = expected decoded bytes, optional).
+    // Full FfWalker run, checked against the known HITS offsets and LZMA section 0x10900A8 (refBin =
+    // expected decoded bytes).
     static int WalkMode(string[] args)
     {
         try
@@ -406,13 +407,9 @@ static class Program
     }
 
     // UEFIStudio.exe --walkcmp <rom> <report.txt>
-    // Universality ladder: walk the ROM with FfWalker and diff the walked volumes/files/
-    // sections against the PHYSICAL items of a UEFIExtract report (Type = Volume/File/Section
-    // lines whose Base is 8 hex digits; N/A-base items are virtual, inside decompressed
-    // parents, and are skipped). Exact off+size match required for every physical item.
-    // Also verifies decode verdicts (DecodedLen == ulen/usize for every decoded section,
-    // every physical "Compressed" report line decoded) and prints a codec census that
-    // cross-checks against the Python census (C:\ai\uefitool\diag\test_tiano.py).
+    // Diffs the walked volumes/files/sections against a UEFIExtract report. Every PHYSICAL item
+    // (8-hex-digit Base) must match by offset and size; N/A-base items are virtual and skipped. Also
+    // checks decoded lengths and prints a codec census.
     static int WalkCmpMode(string[] args)
     {
         try
@@ -523,8 +520,8 @@ static class Program
     }
 
     // UEFIStudio.exe --hii <blob>
-    // Headless HII editor self-test: scan a decoded blob for string/form packages,
-    // run HiiEditorForm.SelfTest (labels + field rows for every op), report PASS/FAIL.
+    // Headless HII editor self-test: scan a decoded blob, run HiiEditorForm.SelfTest, report
+    // PASS/FAIL.
     static int HiiMode(string[] args)
     {
         try
@@ -604,12 +601,9 @@ static class Program
         }
     }
 
-    // Map a decoder prob index into encoder (tag, off) space, per the A_* region layout in
-    // Lzma.cs (A_SpecPos=0, A_IsRep0Long=128, A_RepLenCoder=384, A_LenCoder=896,
-    // A_IsMatch=1408, A_Align=1664, A_IsRep=1680, G0/G1/G2=1692/1704/1716, A_PosSlot=1728,
-    // A_Literal=1984). isMatch/rep0Long cells are transposed: decoder (posState<<4)+state
-    // vs encoder state*16+posState. Len trees: rel<256 -> low array (direct offset), else
-    // high array at rel-256. lp=0 for both test blobs, so literal ctx offset is always 0.
+    // Map a decoder prob index to encoder (tag, off), per the A_* layout in Lzma.cs. isMatch/rep0Long
+    // are transposed: decoder (posState<<4)+state vs encoder state*16+posState. Len trees: rel<256 ->
+    // low array, else high at rel-256. Assumes lp=0.
     static string MapDecIdx(int idx)
     {
         if (idx >= 1984) return "lit," + (idx - 1984);
@@ -634,11 +628,8 @@ static class Program
             Console.WriteLine($"    op[{i}]: '{a[i]}' vs '{b[i]}'{(a[i] != b[i] ? "   <<<" : "")}");
     }
 
-    // Reverse-tree ops (specPos/align): the 7-Zip encoder (RcTree_ReverseEncode: m=(m<<1)|bit)
-    // and decoder (REV_BIT_VAR: i+=m;m+=m / m+=m;i+=m) walk DIFFERENT cell addresses for the
-    // same bit sequence — inherent, not a bug (C harness + our decoder round-trip 20 MB with
-    // it). Both walks are deterministic functions of (base, numBits, bits), so comparing bits
-    // alone is sufficient to detect real divergence in these two regions.
+    // Reverse trees (specPos/align): the 7-Zip encoder and decoder walk DIFFERENT cells for the same
+    // bits, so compare only the bits here.
     static string NormOp(string op)
     {
         int c1 = op.IndexOf(',');
@@ -647,9 +638,10 @@ static class Program
         return (tag == "specPos" || tag == "align") ? tag + ",|," + op.Substring(c2 + 1) : op;
     }
 
-    // UEFIStudio.exe --encrt [--synth] [<inBin> <outFramed>] [--budget=N] [--lc=N --lp=N --pb=N --dic=0xSIZE]
-    // LZMA encoder round-trip: encode -> framed payload -> LzmaDecoder.TryDecode -> byte-compare.
-    // --synth runs a fixed suite of synthetic inputs; otherwise <inBin> <outFramed> are required.
+    // UEFIStudio.exe --encrt [--synth] [<inBin> <outFramed>] [--budget=N] [--lc=N --lp=N --pb=N
+    // --dic=0xSIZE]
+    // LZMA round-trip: encode -> frame -> TryDecode -> compare. --synth runs fixed synthetic inputs;
+    // otherwise <inBin> <outFramed> are required.
     static int EncrtMode(string[] args)
     {
         try
@@ -848,9 +840,8 @@ static class Program
     }
 
     // UEFIStudio.exe --dumpdec <rom> <outPrefix> [--sec=0xOFF]
-    // Dumps the target LZMA section's decoded blob (<prefix>.dec.bin) and the raw
-    // factory payload region [sec.Off+DataOffset, sec.Off+sec.Size) (<prefix>.pay.bin)
-    // for encoder-vs-factory comparison. Target = --sec offset, else largest decoded.
+    // Writes the target section's decoded blob (<prefix>.dec.bin) and raw factory payload
+    // (<prefix>.pay.bin). Target = --sec, else the largest decoded.
     static int DumpDecMode(string[] args)
     {
         try
@@ -914,12 +905,8 @@ static class Program
     }
 
     // UEFIStudio.exe --tianopack <rom>
-    // Matrix verification of the Tiano pack side: walks every section and, for each one
-    // decoded as TIANO/EFI11 (type-01 ctype=1 or type-02 TianoGuid), re-packs its Decoded
-    // blob with the decode-resolved algorithm and compares the result against the factory
-    // payload region: 8-byte LE header {packedSize, dataSize} + stream bytes. PASS = every
-    // Tiano section of the image re-packs byte-identically (the same property RomWriter's
-    // Tiano encode branch relies on for no-edit saves).
+    // Re-packs every TIANO/EFI11-decoded section with its own algorithm and compares with the factory
+    // payload (8-byte LE header {packedSize, dataSize} + stream). PASS = all byte-identical.
     static int TianoPackMode(string[] args)
     {
         try

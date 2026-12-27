@@ -1,23 +1,13 @@
-// Provenance: port of UEFITool common/compression/tiano.cpp pack side (c) 2015 Nikolaj Schlej, BSD-2-Clause. See THIRD-PARTY-NOTICES.txt item 3.
-// TianoPack.cs — C# port of UEFITool's Tiano / EFI 1.1 PACK side (UEFITool-src
-// common/compression/tiano.cpp:352-1025: BitWriter, HuffmanWriter, MatchFinder,
-// Packer, tianoCompress), completing Tiano.cs (unpack side, census-verified on the
-// 20-ROM matrix). Cross-checked against the oracle: AMIBCP's TianoCompress.exe
-// (v0.2 Build 2654, REA-decompiled) reproduces the factory framed streams
-// byte-for-byte (970EX Setup section + PE-blob target).
-//
-// Byte-identity requirements — every quirk below is load-bearing:
-//   - HuffmanWriter's tree/heap order gives equally-frequent symbols their codes in
-//     EDK2's tools' order (tiano.cpp:375-376: "any other order gives other bytes").
-//   - MatchFinder's radix-tree growth order decides WHICH of several equally-long
-//     matches wins (tiano.cpp:512-514: "a simpler search would find other ones and
-//     give other bytes").
-//   - The 16KB buffer accounting (matchBufferSize bytes per match, 1 byte of flags
-//     per 8 symbols) decides where blocks end.
-//
-// Format tables (tiano.cpp:64-77): EFI11 {distanceCountBits 4, windowBits 13,
-// matchBufferSize 3, shortMatchReach 1<<13}; TIANO {5, 19, 5, 1<<11}. formatOf
-// keys on EFI11 (anything else packs as TIANO).
+// Provenance: port of UEFITool common/compression/tiano.cpp pack side (c) 2015 Nikolaj Schlej,
+// BSD-2-Clause. See THIRD-PARTY-NOTICES.txt item 3.
+// Tiano / EFI 1.1 PACK side. Output is byte-identical to the factory streams, and these quirks are
+// load-bearing for that:
+// - HuffmanWriter's tree/heap order decides the codes of equally frequent symbols.
+// - MatchFinder's tree growth order decides WHICH of several equally long matches wins.
+// - The 16KB buffer accounting (matchBufferSize bytes per match, 1 flag byte per 8 symbols) decides
+// where blocks end.
+// EFI11 {distanceCountBits 4, windowBits 13, matchBufferSize 3, shortMatchReach 1<<13}; TIANO {5, 19,
+// 5, 1<<11}.
 using System.Numerics;
 
 namespace BiosEditor;
@@ -186,9 +176,8 @@ static partial class Tiano
             }
         }
 
-        // How many codes of each length there are. The tree can be deeper than the
-        // longest code, so the deepest symbols move up and shorter codes are split
-        // until the code is complete again (tiano.cpp:483-484).
+        // Codes per length. The tree can be deeper than the longest code, so the deepest symbols move
+        // up and shorter codes split until the code is complete again.
         uint[] LengthCounts()
         {
             var depths = new uint[_weights.Count];
@@ -220,12 +209,10 @@ static partial class Tiano
         }
     }
 
-    // ---- match search (tiano.cpp:518-762 MatchFinder) ----
-    // Finds the longest match before each position of the data, in a tree of all
-    // strings that begin in the window. The text holds two windows: nodes from
-    // windowSize on are the leaves (one for each position in its second half), the
-    // ones below are inner nodes; the leaves' numbers are also the roots, one for
-    // each first byte.
+    // ---- match search ----
+    // Finds the longest match before each position, in a tree of all strings that begin in the window.
+    // The text holds two windows: nodes from windowSize on are leaves (one per position in the second
+    // half), lower ones are inner nodes; leaf numbers double as the roots, one per first byte.
     sealed class MatchFinder
     {
         readonly byte[] _data;
@@ -565,9 +552,7 @@ static partial class Tiano
             }
         }
 
-        // tiano.cpp:831-837 bitCount — the NUMBER OF BITS the value has (highest set
-        // bit position + 1), NOT the population count: distance 6 has 3 bits, so the
-        // decoder reconstructs it as (1 << 2) | 2 extra bits. PopCount would say 2.
+        // NUMBER OF BITS in the value (highest set bit + 1), NOT the population count.
         static int BitCount(uint value) => 32 - BitOperations.LeadingZeroCount(value);
 
         void AddSymbol(uint symbol, uint distance)
@@ -716,11 +701,8 @@ static partial class Tiano
         }
     }
 
-    /// <summary>
-    /// Debug (packtest trace): run the MatchFinder over data and print the state the
-    /// packData loop would see at each position: len/mp = carried match length and
-    /// match start (data offsets), dist = the distance the packer would encode.
-    /// </summary>
+    /// <summary>Debug: run the MatchFinder and print what packData would see per position: len/mp =
+    /// match length and start, dist = the distance to encode.</summary>
     public static void TraceFinder(byte[] data, int windowBits, int count)
     {
         var finder = new MatchFinder(data, windowBits);
@@ -734,10 +716,8 @@ static partial class Tiano
         }
     }
 
-    /// <summary>
-    /// Compress data (tiano.cpp:1020-1025 tianoCompress): 8-byte LE header
-    /// [packedSize][unpackedSize] + the packed stream. algorithm: 0 = EFI1.1, 1 = Tiano.
-    /// </summary>
+    /// <summary>Compress data: 8-byte LE header [packedSize][unpackedSize] + the packed stream.
+    /// algorithm: 0 = EFI1.1, 1 = Tiano.</summary>
     public static byte[] Pack(byte[] data, int algorithm)
     {
         byte[] packed = new Packer(data, FormatOf(algorithm)).Packed;

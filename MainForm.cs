@@ -1,9 +1,8 @@
 namespace BiosEditor;
 
-/// <summary>Main window: load a BIOS image, walk the FV structure, browse it as a tree.
-/// Double-click a decoded (LZMA) section (or right-click → Open HII/IFR editor) to browse
-/// its HII content in the human-readable <see cref="HiiEditorForm"/>. File &gt; Open HII blob…
-/// loads a standalone IFR/string blob directly.</summary>
+/// <summary>Main window: load a BIOS image, walk its FV structure and browse it as a tree. Double-click
+/// a decoded LZMA section to open it in <see cref="HiiEditorForm"/>; File &gt; Open HII blob loads a
+/// standalone blob.</summary>
 public sealed class MainForm : Form
 {
     readonly TreeView _tree = new() { Dock = DockStyle.Fill, HideSelection = false };
@@ -13,9 +12,8 @@ public sealed class MainForm : Form
     readonly ToolStripMenuItem _hiiItem = new("Open &HII blob…");
     byte[]? _rom;
     string _romPath = "";
-    // The live HII editor window, if one is open. Single-window flow: opening another
-    // ROM/blob loads INTO this window (HiiEditorForm.LoadNew) instead of spawning a
-    // second editor window. Nulled by the editor's FormClosed hook (TrackEditor).
+    // The live HII editor, if open. Opening another ROM/blob loads INTO it instead of opening a second
+    // window. Nulled by its FormClosed hook.
     HiiEditorForm? _editor;
 
     // File name of the loaded ROM for editor-window titles; null when no ROM is loaded.
@@ -60,11 +58,8 @@ public sealed class MainForm : Form
 
         if (autoOpen != null)
         {
-            // Startup ROM: begin hidden — the tree window must not pop up at all.
-            // Force the handle now so OpenRom's BeginInvoke has a target, and queue
-            // the load. Program.cs runs a bare Application.Run() in this mode; the
-            // auto-opened editor becomes the only window (Loaded -> OnAutoEditor),
-            // or this window shows itself when no browser opens / the load fails.
+            // Startup ROM: stay hidden, but force the handle now so OpenRom's BeginInvoke has a
+            // target. This window shows itself only if no editor opens or the load fails.
             Visible = false;
             _ = Handle;
             BeginInvoke(() => OpenRom(autoOpen));
@@ -76,18 +71,14 @@ public sealed class MainForm : Form
         using var dlg = new OpenFileDialog
         {
             Title = "Open BIOS image",
-            // ALL FILES, no extension filter (user decision 2026-12-19): detection is
-            // 100% content-driven (_FVH signatures, section GUIDs, LZMA props) and
-            // vendors name BIOS files by VERSION ("Z890AELTDUOX.F4b", "E7A70IMS.170")
-            // — the extension set is unbounded, so no filter list can cover it. The
-            // user picks the file; the walker validates it by content.
+            // No extension filter: vendors name BIOS files by version (.F4b, .170), and the walker
+            // validates by content.
             Filter = "All files (*.*)|*.*",
             InitialDirectory = DialogDir.Pick(DialogDir.RomDir)
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        // Single-window flow: a live editor loads the new ROM in place — gate on
-        // discarding its session work FIRST, so a declined switch leaves the tree
-        // showing the same ROM the editor still displays.
+        // Ask about discarding session work FIRST, so a declined switch leaves the tree on the ROM the
+        // editor still shows.
         if (_editor is { IsDisposed: false } ed && !ed.ConfirmSwitch(Path.GetFileName(dlg.FileName))) return;
         OpenRom(dlg.FileName);
     }
@@ -107,11 +98,9 @@ public sealed class MainForm : Form
         OpenHiiEditor(blob, Path.GetFileName(dlg.FileName));
     }
 
-    // rom/secOff/decOff: when set, the editor can save the WHOLE ROM back (RomWriter):
-    // blob is a slice of decoded section `secOff`, placed at `decOff` inside it.
-    // romName: loaded ROM's file name for the editor's window title (null => blob title).
-    // The session-work switch gate lives in HiiScanned (after the scan), so an empty
-    // blob never prompts.
+    // rom/secOff/decOff: when set, the editor can save the WHOLE ROM; blob sits at `decOff` inside
+    // decoded section `secOff`. romName is for the title (null => blob title). The discard prompt is
+    // in HiiScanned, after the scan, so an empty blob never prompts.
     void OpenHiiEditor(byte[] blob, string srcDesc, byte[]? rom = null, int secOff = -1, int decOff = 0, string? romName = null)
     {
         _statusLabel.Text = $"Scanning {blob.Length:N0} bytes for HII packages…";
@@ -194,11 +183,8 @@ public sealed class MainForm : Form
             (pre > 0 ? $" — container: 0x{pre:X}-byte prefix stripped, saves are chip-exact" : "");
         _openItem.Enabled = true;
         if (_tree.Nodes.Count > 0) _tree.Nodes[0].Expand();
-        // A ROM load auto-opens the editor — let it take over: hide the tree window
-        // (the editor is the window the user actually edits in). Closing the editor
-        // exits the app only while this window stays hidden; re-showing the tree
-        // (editor toolbar "Open ROM…") detaches that wiring. A live editor window is
-        // REUSED (LoadNew swaps the document in place) — single-window app.
+        // Auto-open the editor and hide this window. Closing the editor exits the app only while this
+        // window stays hidden. A live editor is reused.
         HiiEditorForm.AutoBind.TryOpen(this, rom, w, _editor, Path.GetFileName(path), OnAutoEditor, OnAutoNoBrowser);
     }
 
@@ -208,13 +194,9 @@ public sealed class MainForm : Form
         Hide();
     }
 
-    // Remember the live editor + wire "editor closed => app closed" (fires only while
-    // this tree window stays hidden). Idempotent per instance: the reuse flow re-invokes
-    // OnAutoEditor with the SAME window after LoadNew, and the hook must be added once.
-    // With a re-entrancy guard: MainForm.Close() disposes owned forms, which re-fires
-    // the editor's FormClosed, which would call Close() again (observed: a 1033-deep
-    // Close/WmClose/OnFormClosed stack overflow at shutdown). The flag makes
-    // close-once explicit.
+    // Remember the live editor and close the app with it while this window is hidden. The hook is
+    // added once per instance. The guard stops recursion: Close() disposes owned forms, which re-fires
+    // the editor's FormClosed.
     void TrackEditor(HiiEditorForm f)
     {
         if (ReferenceEquals(_editor, f)) return;
@@ -231,12 +213,8 @@ public sealed class MainForm : Form
 
     void OnAutoNoBrowser(string reason)
     {
-        // No HII content found (or the open failed): show the tree so the app is
-        // never an invisible process in startup-hidden mode, and put the WHY in the
-        // status line. A legacy-only dump (zero _FVH volumes) or an early-Aptio
-        // image whose Setup modules carry HII metadata but no FormSet packages is
-        // not a bug — it's the honest verdict, and the user deserves to see it
-        // instead of an unexplained empty pane.
+        // No HII content, or the open failed: show the tree and put the reason in the status line, so
+        // the app is never invisible.
         if (!Visible) Show();
         _statusLabel.Text += $" — editor tree: {reason}";
     }

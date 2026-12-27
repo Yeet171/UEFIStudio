@@ -1,30 +1,18 @@
-// FfSecDecode.cs — single-section decode helper: parses ONE section header at an offset
-// in the ROM and decodes its payload with whichever codec applies. Shared by:
-//   - FfWalker.SecWalk (full-image walk; FfWalker fills its own header fields, then calls
-//     this for the payload), and
-//   - HiiEditorForm.DecodeTargetSection (Customize hub: decodes just the target section
-//     instead of walking the whole image).
-// Codec verdicts are census-verified against UEFIExtract reports on the 20-ROM sample
-// matrix (C:\ai\uefitool\diag\test_tiano.py + --walkcmp ladder, 14 ROMs, zero failures):
-//   type 0x01 Compressed: [ulen u32][ctype u8][payload];
-//     ctype 1 = Tiano/EFI1.1 dual-format (Tiano.cs), 2 = AMI custom LZMA (13-byte header,
-//     same as the GUID form), 0x86 = LZMAF86 (no usize; x86 branch conversion NOT applied),
-//     0 = RAW (uncoded).
-//   type 0x02 GUID-defined: body at DataOffset; LZMA GUIDs (98584EEE/235ED80E/EA2199BD) =
-//     AMI custom LZMA; AD8012A3 = Tiano/EFI1.1; F53332CE/C0FA1E99 = AMD-Zlib (0x100-byte
-//     header, CompressedSize u32 @+0x14, RFC1950 zlib at +0x100).
-// Returns null when the section is not decodable; warn explains why.
+// Parse one section header and decode its payload. Shared by FfWalker.SecWalk and
+// HiiEditorForm.DecodeTargetSection.
+//   0x01 Compressed: [ulen u32][ctype u8][payload]; ctype 0 raw, 1 Tiano/EFI1.1, 2 AMI LZMA (13-byte
+//   header), 0x86 LZMAF86 (x86 conversion NOT applied).
+//   0x02 GUID-defined, body at DataOffset: 98584EEE/235ED80E/EA2199BD AMI LZMA; AD8012A3 Tiano/EFI1.1;
+//   F53332CE/C0FA1E99 AMD zlib (0x100-byte header, compressed size u32 at +0x14).
+// Returns null when not decodable; warn says why.
 using System;
 
 namespace BiosEditor;
 
 static class FfSecDecode
 {
-    /// <summary>
-    /// Decode the section at secOff. codec: TIANO/EFI11/AMI-LZMA/LZMAF86/RAW/AMD-ZLIB
-    /// (null when not decoded). ulen: declared uncompressed length when known.
-    /// warn: failure/partial reason (null when clean).
-    /// </summary>
+    /// <summary>Decode the section at secOff. codec is null when not decoded; ulen is the declared size
+    /// when known; warn is null when clean.</summary>
     public static byte[]? Decode(byte[] rom, int secOff, out string? codec, out string? warn, out uint ulen)
     {
         codec = null; warn = null; ulen = 0;
@@ -67,9 +55,8 @@ static class FfSecDecode
             }
             if (ctype == 0x86)
             {
-                // LZMAF86: [props u8][dict u32][stream], no usize - decode size = ulen.
-                // NOTE: x86 branch conversion (z7_BranchConvSt_X86_Dec) NOT applied; no 0x86
-                // sections exist on the sample matrix (UEFITool utility.cpp does convert).
+                // LZMAF86: [props u8][dict u32][stream], no size field, so decode ulen bytes. The x86
+                // branch conversion is NOT applied.
                 if (pay + 5 + 20 > secEnd) { warn = "LZMAF86 payload truncated"; return null; }
                 byte props = rom[pay];
                 uint dicRaw = (uint)(rom[pay + 1] | (rom[pay + 2] << 8) | (rom[pay + 3] << 16) | ((uint)rom[pay + 4] << 24));

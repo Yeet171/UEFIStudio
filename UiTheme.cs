@@ -1,25 +1,8 @@
-// UiTheme.cs — UEFI Studio modern dark design system ("graphite").
-//
-// Achromatic black/graphite surfaces (no blue tint) with two semantic accents:
-//   Accent  (cyan)  — selection, primary actions, the "read" side of the app
-//   Accent2 (amber) — unsaved edits, the "write" side of the app
-// Everything else is neutral gray: window bg, panels, grids, borders, text.
-//
-// Modern touches on top of the palette:
-//   - Segoe UI Variable typography (runtime-detected, Segoe UI fallback),
-//   - TreeView chevron expanders (not +/- glyphs) + 24px rows + row hover,
-//   - DataGridView with horizontal-only rules, flat header, subtle zebra,
-//   - rounded flat buttons (primary = solid accent with dark text),
-//   - pane headers with an accent identity dot,
-//   - palette-framed inputs: the OS draws FixedSingle borders light gray
-//     (100,100,100) even in dark mode, so TextBox/NumericUpDown get framed by
-//     a 1px-padding WrapFrame panel instead (see HiiEditorForm._rawWrap).
-//
-// TreeView geometry was probed empirically (tvprobe) on .NET 10: with the default
-// painter, a level-L node's Bounds.X == (L+1)*Indent and its text starts at
-// Bounds.X+2; the expand glyph sits at Bounds.X-14 (10px wide zone). Owner-draw
-// keeps that layout, so the handler below reproduces it exactly — minus the
-// connector lines (deliberate: flat modern look).
+// UEFI Studio dark theme: neutral graphite surfaces with two semantic accents, Accent (cyan:
+// selection, primary actions, "read") and Accent2 (amber: unsaved edits, "write").
+// TreeView geometry (.NET 10 default painter): a level-L node has Bounds.X == (L+1)*Indent, text at
+// Bounds.X+2, expand glyph at Bounds.X-14 (10px zone). The owner-draw handler reproduces it, minus the
+// connector lines.
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -85,20 +68,13 @@ static class Ui
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
-    // NOTE on system dark mode: Program.Main calls ApplicationConfiguration.Initialize()
-    // FIRST and Application.SetColorMode(SystemColorMode.Dark) right after — that .NET 10
-    // API is what themes OS-drawn bits (scrollbars, dialogs, tooltips, menus) dark. The
-    // order matters: SetColorMode before Initialize crashes every headless mode (it
-    // creates the hidden theme window, and Initialize's SetCompatibleTextRenderingDefault
-    // then throws). The manual uxtheme ordinal recipe (#135/#133/#104) is silently
-    // INEFFECTIVE on Win11 for this app — don't re-add it.
+    // Dark mode: Program.Main must call ApplicationConfiguration.Initialize() BEFORE
+    // Application.SetColorMode(Dark); the reverse order crashes every headless mode. The uxtheme
+    // ordinal recipe (#135/#133/#104) has no effect here on Win11, don't re-add it.
 
     static Icon? _appIcon;
     static bool _appIconTried;
-    // App icon for every window (taskbar / Alt-Tab identity; the exe itself gets
-    // the same picture from csproj <ApplicationIcon>). Loaded from the embedded
-    // app.ico — LogicalName is pinned in the csproj so it never depends on the
-    // RootNamespace/AssemblyName (which was renamed BiosEditor -> UEFIStudio).
+    // App icon for every window, from the embedded app.ico (LogicalName pinned in the csproj).
     public static Icon? AppIcon
     {
         get
@@ -263,10 +239,8 @@ static class Ui
             TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine |
             TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-        // Chevron expander for expandable nodes (also lazy nodes via the hook):
-        // right-pointing when collapsed, down-pointing when expanded — the modern
-        // explorer/IDE glyph, replacing the old +/- line pair. Same 10px zone the
-        // default painter uses (centered ~10px left of the node text).
+        // Chevron expander (also lazy nodes via the hook): right when collapsed, down when expanded,
+        // in the default painter's 10px zone.
         bool hasKids = e.Node.Nodes.Count > 0 || (LazyGlyph?.Invoke(e.Node) ?? false);
         if (hasKids)
         {
@@ -311,18 +285,15 @@ static class Ui
         };
         g.ColumnHeadersHeight = 32;
         g.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-        // DGV paints its own 2px raised edge along the TOP of the column-header row
-        // (white+gray in light mode) that reads as a stray seam under the pane
-        // heading. No property suppresses it — paint over it with the header
-        // background instead.
+        // DGV paints its own 2px raised edge along the top of the header row and no property
+        // suppresses it: paint over it.
         g.Paint += (_, pe) =>
         {
             if (!g.ColumnHeadersVisible || g.ColumnHeadersHeight <= 0) return;
             using var b = new SolidBrush(g.ColumnHeadersDefaultCellStyle.BackColor);
             pe.Graphics.FillRectangle(b, 0, 0, g.Width, 2);
-            // The DGV draws the header's bottom row in system ControlDark (40,40,40)
-            // regardless of GridColor — repaint it as a palette Hair rule so the
-            // header/rows junction matches every other row separator.
+            // The DGV draws the header's bottom row in system ControlDark regardless of GridColor:
+            // repaint it as a Hair rule.
             using var h = new SolidBrush(Hair);
             pe.Graphics.FillRectangle(h, 0, g.ColumnHeadersHeight - 1, g.Width, 1);
         };
@@ -355,12 +326,8 @@ static class Ui
         tb.BackColor = Input;
         tb.ForeColor = Text;
         tb.BorderStyle = BorderStyle.FixedSingle;
-        // NOTE: the FixedSingle border is drawn by the OS text-edit theme and stays
-        // light gray (100,100,100) even in dark mode. A Paint-event ring overlay is
-        // a NO-OP (the native edit paints after the Paint event) — to reframe a
-        // TextBox in palette colors, wrap it in a 1px-Padding WrapFrame panel
-        // instead (BorderStyle.None first; see _rawWrap in HiiEditorForm). Small
-        // inline inputs may keep the OS border as an input affordance.
+        // The OS draws the FixedSingle border light gray even in dark mode, and a Paint overlay is a
+        // NO-OP. For palette framing use BorderStyle.None inside a WrapFrame panel.
         return tb;
     }
 
@@ -374,11 +341,8 @@ static class Ui
         n.BorderStyle = BorderStyle.None;
     }
 
-    /// <summary>A 1px palette-colored frame around a borderless input control
-    /// (TextBox/NumericUpDown). Position/size the returned panel where the child
-    /// used to live; the child docks to fill. The OS-drawn FixedSingle border of
-    /// these controls stays light gray in dark mode, so palette framing has to
-    /// come from a wrapper.</summary>
+    /// <summary>1px palette-colored frame around a borderless input. Position/size the returned panel;
+    /// the child docks to fill.</summary>
     public static Panel WrapFrame(Control c)
     {
         var p = new Panel { BackColor = Border, Padding = new Padding(1) };
@@ -404,9 +368,8 @@ static class Ui
         return p;
     }
 
-    // Rounded flat button: borderless fill, solid-accent primary variant with
-    // dark text (the modern primary-button pattern), hover/press tints. The
-    // rounded Region is recomputed on every resize so AutoSize buttons stay safe.
+    // Rounded flat button; the primary variant is solid accent with dark text. The Region is
+    // recomputed on resize so AutoSize buttons stay safe.
     public static Button DarkButton(this Button b, bool primary = false)
     {
         b.FlatStyle = FlatStyle.Flat;
@@ -429,10 +392,8 @@ static class Ui
     }
 
     // ---- flat panel headers (pane titles) ----
-    // A one-line label strip that names a pane and (optionally) carries a right-side
-    // status. Painted by hand so the header can hold both a left title and a right
-    // status line in one control — Label can't do two alignments. Modern identity:
-    // a small accent dot before the title (was a full-height edge tick).
+    // Hand-painted strip with an accent dot, a left title and an optional right status (Label can't do
+    // two alignments).
 
     public sealed class PaneHeader : Control
     {

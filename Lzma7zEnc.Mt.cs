@@ -1,52 +1,17 @@
-// Provenance: faithful C# port of 7-Zip 26.02 C (LzFindMt.c / LzFindOpt.c / Threads.c) - upstream Igor Pavlov, public domain. See THIRD-PARTY-NOTICES.txt item 1.
-// =====================================================================
-// Multithreaded match finder — faithful C# port of 7-Zip 26.02
-// LzFindMt.c + LzFindOpt.c (GetMatchesSpecN_2) + Threads.c sync primitives.
-//
-// 7-Zip's MT LZMA parallelizes ONLY the match finder: the HASH thread
-// computes 4-byte hash chains, the BT thread walks the binary trees, and
-// the serial LZ encoder thread consumes the results. The encoder core in
-// Lzma7zEnc.cs is untouched; MT mode engages only when numThreads > 1 is
-// passed, and the output must then be byte-identical to the ST path.
-// (C always spawns exactly two worker threads regardless of the requested
-// numThreads value; numThreads > 1 merely enables the pipeline — the same
-// holds here.)
-//
-// Pipeline geometry (LzFindMt.c):
-//   hashBuf: kMtHashNumBlocks(2) x kMtHashBlockSize(1<<17) uints = 1 MB
-//   btBuf:   kMtBtNumBlocks(16) x kMtBtBlockSize(1<<16) uints = 4 MB
-//
-// btBuf block layout: [blockTotalUint][availSum][per-position records...]
-// Per-position record: [X][payload of X uints]; X = 2 * (number of
-// (len, dist) pairs in the record) — always even; X = 0 means "no BT match
-// at this position". The LZ thread consumes one record at a time:
-//   GetMatches: X = *btBufPos; btBufPos advances past the record; the
-//               X/2 pairs are appended to _matches after the mix pairs.
-//   Skip:       btBufPos += *btBufPos + 1  (X + 1 = record size).
-// LONG_MATCH_OPT records in GetMatchesSpecN_2 emit a complete [2][pair]
-// record per consecutive same-delta position (the leading 2 IS that
-// position's X header), so records always tile the block contiguously.
-//
-// C pointers become indices into _data / _hash / _mtHashBuf / _mtBtBuf.
-// C's failureBuf becomes the trailing pseudo-block at index kMtFailBase in
-// _mtBtBuf ([kMtFailBase] = len 0, limit = kMtFailBase + 1).
-// C's CriticalSection becomes Monitor.Enter/Exit with csWasEntered
-// tracking (NOT `lock` — MtSyncGetNextBlock/MtSyncStopWriting/BtFillBlock
-// perform conditional unlock-then-relock sequences around blocking waits).
-//
-// Thread-ownership split (disjoint state, no cross-thread locks on _hash):
-//   h4 table  -> hash thread only (MtGetHeads + Init_HighHash)
-//   son tree  -> BT thread only  (MtGetMatchesSpecN2)
-//   h2/h3     -> LZ thread only  (MtMixMatches3 / MtSkip)
-// All cross-thread ordering is provided by the semaphores/events (and, for
-// hashSync.cs, the BT thread's conditional lock in BtFillBlock).
-//
-// Verification chain (byte-identical output): C# MT == C MT (faithful
-// port) == C ST (proven on the corpus) == C# ST (proven). The C#-side
-// invariant C# MT == C# ST additionally holds by construction: both modes
-// share MatchFinderCreate (same _hash geometry / _hashMask) and the same
-// encoder core; only the match-list production differs.
-// =====================================================================
+// Provenance: faithful C# port of 7-Zip 26.02 C (LzFindMt.c / LzFindOpt.c / Threads.c) - upstream Igor
+// Pavlov, public domain. See THIRD-PARTY-NOTICES.txt item 1.
+// Multithreaded match finder. The HASH thread computes hash chains, the BT thread walks the trees, and
+// the serial LZ encoder thread consumes the results. Output must be byte-identical to the ST path.
+// numThreads > 1 only enables the pipeline; there are always two workers, as in C.
+// Buffers: hashBuf = 2 blocks x (1<<17) uints; btBuf = 16 blocks x (1<<16) uints.
+// btBuf block: [blockTotalUint][availSum][records]; a record is [X][X uints], X = 2 * pair count, 0 =
+// no BT match. The LZ thread consumes one record per position. LONG_MATCH_OPT emits a full [2][pair]
+// record per position, so records always tile the block.
+// C pointers become indices into _data / _hash / _mtHashBuf / _mtBtBuf; C's failureBuf is the
+// pseudo-block at kMtFailBase. The critical section uses Monitor.Enter/Exit, NOT `lock`, because of
+// conditional unlock/relock around waits.
+// Thread ownership (disjoint, no locks on _hash): h4 table = hash thread; son tree = BT thread; h2/h3
+// = LZ thread. Semaphores and events give all ordering.
 
 namespace BiosEditor;
 
@@ -122,11 +87,8 @@ internal sealed partial class Lzma7zEnc
             wasCreated = true;
         }
 
-        // C: MtSync_Init — semaphores are (re)created for each encode start.
-        // freeSemaphore gets +1 slack over C's max count: token accounting shows the
-        // normal path never exceeds numBlocks (the stop token is always consumed by
-        // the worker's next Wait), but abnormal/throw paths can transiently exceed —
-        // the slack is free insurance against SemaphoreFullException.
+        // C: MtSync_Init. Semaphores are recreated per encode. freeSemaphore gets +1 slack because
+        // abnormal paths can briefly exceed numBlocks.
         public void MtSyncInit(int numBlocks)
         {
             if (!needStart || csWasEntered)
@@ -183,9 +145,8 @@ internal sealed partial class Lzma7zEnc
             needStart = true;
         }
 
-        // C: MtSync_Destruct — StopWriting first ("stop(btSync) will stop (htSync)
-        // also"), then exit + canStart + Join. Deadlock-free from any worker position:
-        // every worker wait is interruptible by the stop/exit tokens or by canStart.
+        // C: MtSync_Destruct. StopWriting (stopping btSync also stops htSync), then exit + canStart +
+        // Join. Every worker wait can be interrupted, so this cannot deadlock.
         public void Destruct()
         {
             if (wasCreated)
@@ -206,19 +167,15 @@ internal sealed partial class Lzma7zEnc
 
     // ----- create / init / destruct -----
 
-    // C: MatchFinderMt_Create (LzFindMt.c 856-878): allocate the pipeline buffers,
-    // run MatchFinder_Create with adjusted keep sizes (before += hash+bt buffers,
-    // after += kMtHashBlockSize), then start both worker threads.
+    // C: MatchFinderMt_Create (LzFindMt.c 856-878): allocate the buffers, create the finder with
+    // larger keep sizes, start both workers.
     void MatchFinderMtCreate(uint historySize, uint keepAddBufferBefore, uint matchMaxLen, uint keepAddBufferAfter)
     {
         if (kMtBtBlockSize <= matchMaxLen * 4)
             throw new ArgumentException("matchMaxLen too large for MT mode");
         _mtHashBuf = new uint[kHashBufferSize];
         _mtBtBuf = new uint[kBtBufferSize + 1];  // +1: failure pseudo-block at kMtFailBase
-        // expectedDataSize = _srcLen — the same hash-mask computation as the ST path
-        // (C hands MatchFinder_Create expectedDataSize=-1; for inputs >= 8 MiB both
-        // compute the same mask, and keeping the C# computation preserves the
-        // structural C# MT == C# ST invariant for any input size).
+        // Pass _srcLen as in the ST path so both modes get the same hash mask.
         MatchFinderCreate(historySize,
             keepAddBufferBefore + (uint)(kHashBufferSize + kBtBufferSize),
             matchMaxLen,
@@ -247,17 +204,14 @@ internal sealed partial class Lzma7zEnc
         _mtHashNumAvail = 0;
         _mtFailureBT = false;
 
-        // C: MatchFinder_Init_4 — "Init without data reading"; pos = streamPos = 1 is
-        // the optimal smallest value. The hash thread's directInputRem mirrors C's
-        // MatchFinder_SET_DIRECT_INPUT_BUF (set at SetInputBuf time = srcLen).
+        // C: MatchFinder_Init_4. pos = streamPos = 1 is the smallest valid value; directInputRem =
+        // srcLen.
         _mtHPos = _mtHStreamPos = 1;
         _mtHDirectInputRem = _srcLen;
         _mtHStreamEndWasReached = false;
         _mtHBuffer = 0;
 
-        // C: MatchFinder_Init_LowHash — zero the h2/h3 region (the h4 region is zeroed
-        // by the hash thread via Init_HighHash at canStart). _hash is freshly
-        // allocated per encode (CLR-zeroed); the loop mirrors C anyway.
+        // C: MatchFinder_Init_LowHash: zero h2/h3 (the hash thread zeroes h4).
         MtInitLowHash();
 
         _bufPos = 0;  // pointerToCurPos == data base at start (C# _bufPos doubles as pointerToCurPos)
@@ -338,9 +292,8 @@ internal sealed partial class Lzma7zEnc
             _mtBtBufPos = blk + 2;
             if (numItems < 2 || numItems > kMtBtBlockSize)
             {
-                // Bad/empty block: switch to the failure pseudo-block. btNumAvailBytes is
-                // deliberately NOT decreased ("that can be unexpected for the code that
-                // have loaded another value before").
+                // Bad/empty block: switch to the failure pseudo-block. btNumAvailBytes is deliberately
+                // NOT decreased.
                 _mtBtBuf[kMtFailBase] = 0;
                 _mtBtBufPos = kMtFailBase;
                 _mtBtBufPosLimit = kMtFailBase + 1;
@@ -366,11 +319,8 @@ internal sealed partial class Lzma7zEnc
         return MtGetNextBlockBt();
     }
 
-    // C: MatchFinderMt_GetMatches (vtable, numHashBytes=4). Returns the number of
-    // uints written to _matches. Record: len = X (payload uint count, even); the
-    // record is consumed wholesale; X/2 (len, dist) pairs are appended after the
-    // mix pairs. X <= 64 always (tree walk: <= 32 cutValue iterations x 2 uints;
-    // LONG_MATCH_OPT records: X = 2), so _matches (548) cannot overflow.
+    // C: MatchFinderMt_GetMatches (numHashBytes=4). Returns the uints written to _matches: mix pairs,
+    // then the record's X/2 pairs. X <= 64, so _matches (548) cannot overflow.
     int MtGetMatches()
     {
         uint[] buf = _mtBtBuf;
@@ -522,9 +472,8 @@ internal sealed partial class Lzma7zEnc
                     hashBuf[headsOff] = 2;
                     hashBuf[headsOff + 1] = num;
 
-                    // heads[1] = the number of avail bytes. If (avail < numHashBytes) the
-                    // stream was finished: HASH_THREAD and BT_THREAD must move position for
-                    // heads[1] bytes; the thread keeps emitting header-only blocks {2, num}.
+                    // heads[1] = available bytes. Below numHashBytes the stream is finished: both
+                    // workers still advance by heads[1], and header-only blocks {2, num} are emitted.
                     if (num >= kNumHashBytes)
                     {
                         num = num - kNumHashBytes + 1;
@@ -574,11 +523,8 @@ internal sealed partial class Lzma7zEnc
             _mtHStreamEndWasReached = true;
     }
 
-    // C: GetHeads4 / GetHeads4b via GetHeads_LOOP. Heads are written to
-    // _mtHashBuf[headsOff..]; p = _mtHBuffer, pos = _mtHPos, hash = the h4 region.
-    // crc0/crc1 were precomputed in MatchFinderMtInit (identical values to C's
-    // per-call stack tables). The value needs no mask: crc0/crc1 are masked and the
-    // raw byte terms fit in hashMask's low bits (GetHashMask guarantees >= 0xFFFF).
+    // C: GetHeads4 / GetHeads4b. Heads go to _mtHashBuf[headsOff..]. The value needs no mask:
+    // crc0/crc1 are masked and the raw terms fit hashMask's low bits.
     void MtGetHeads(uint numHeads, int headsOff)
     {
         byte[] data = _data;
@@ -641,11 +587,8 @@ internal sealed partial class Lzma7zEnc
         }
     }
 
-    // C: BtFillBlock — lock hashSync.cs only when !needStart (the first GetNextBlock
-    // inside BtGetMatches will re-enter/re-exit as needed); unconditional unlock after
-    // ("We suppose that we have called GetNextBlock() from start. So buffer is LOCKED").
-    // In practice needStart is always false here: canStart(hashSync) is set by the LZ
-    // thread's first GetNextBlock, which clears needStart first.
+    // C: BtFillBlock. Lock hashSync.cs only when !needStart; always unlock after, since GetNextBlock
+    // leaves it locked.
     void MtBtFillBlock(uint globalBlockIndex)
     {
         MtSync sync = _mtHashSync;
@@ -702,9 +645,8 @@ internal sealed partial class Lzma7zEnc
                 if (avail >= kNumHashBytes)
                     continue;
 
-                // (avail < numHashBytes): the stream was finished. Fill (d) for (avail)
-                // remaining bytes — one [X=0] record per byte — for the LZ_THREAD
-                // (receiver). pos/cyclicBufferPos are NOT updated here.
+                // Stream finished: emit one [X=0] record per remaining byte. pos/cyclicBufferPos are
+                // NOT updated here.
                 _mtHashNumAvail = 0;
                 d[dOff] = curPos + avail;
                 int di = dOff + (int)curPos;
@@ -785,21 +727,10 @@ internal sealed partial class Lzma7zEnc
         }
     }
 
-    // C: GetMatchesSpecN_2 (LzFindOpt.c 223-400) — verbatim transcription with
-    // pointers -> indices. son is accessed as _hash[_sonOff + rel]; d / hash /
-    // limit / size are indices into _mtBtBuf / _mtHashBuf; lenLimit / cur are
-    // indices into _data. Returns the final d index, or -1 for C's NULL (the
-    // caller then sets failure_BT).
-    //
-    // Index notes:
-    //  - C uses size_t for pos / _cyclicBufferPos / _maxLen to dodge an old-MSVC
-    //    movsx bug; all values are < 2^32 here, so uint is equivalent.
-    //  - len0/len1/len are Byte* in C; every use is a comparison or an offset into
-    //    the same array (_data), so index arithmetic is equivalent.
-    //  - pair/ptr0/ptr1/dest/src are CLzRef* (son); the son-relative offset can be
-    //    negative before the wrap adjustment
-    //    (cyc - delta + (cyc < delta ? cbs : 0)), which equals the signed int
-    //    arithmetic used here (|offset| <= cyclicBufferSize < 2^31).
+    // C: GetMatchesSpecN_2 (LzFindOpt.c 223-400), pointers -> indices: son = _hash[_sonOff + rel];
+    // d/limit in _mtBtBuf; hash/size in _mtHashBuf; lenLimit/cur in _data. Returns the final d index,
+    // or -1 for C's NULL (caller sets failure_BT). C's size_t values are all < 2^32, so uint is
+    // equivalent; son-relative offsets can be negative before the wrap adjustment.
     int MtGetMatchesSpecN2(int lenLimitIdx, uint pos, int cur, uint cutValue, int dIdx,
         uint maxLenParam, int hashIdx, int limitIdx, int sizeIdx, uint cycParam, uint cbsParam, out uint posRes)
     {
@@ -866,9 +797,7 @@ internal sealed partial class Lzma7zEnc
 
                     uint pair0 = son[pair];  // USE_SON_PREFETCH
 
-                    // C: len[diff] == len[0] — the candidate match byte vs the byte at the
-                    // advancing len pointer (len0/len1 track verified prefixes from cur).
-                    // lenLimitIdx is only the BOUND (++len != lenLimitIdx), not the comparee.
+                    // C: len[diff] == len[0]. lenLimitIdx is only the BOUND, not the comparee.
                     if (data[len + diff] == data[len])
                     {
                         if (++len != lenLimitIdx && data[len + diff] == data[len])
@@ -889,9 +818,8 @@ internal sealed partial class Lzma7zEnc
 
                                 buf[distancesIdx - 1] = (uint)(d - distancesIdx);  // _distances[-1]
 
-                                // USE_LONG_MATCH_OPT: the following positions share delta and
-                                // the maximal match; each emits a complete [2][pair] record
-                                // (the leading 2 is that position's X header).
+                                // USE_LONG_MATCH_OPT: following positions share delta and the maximal
+                                // match; each emits a full [2][pair] record.
                                 if (hashIdx >= sizeIdx || hb[hashIdx] != delta ||
                                     data[lenLimitIdx + diff] != data[lenLimitIdx] ||
                                     d >= limitIdx)

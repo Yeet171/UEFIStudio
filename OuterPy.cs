@@ -1,19 +1,10 @@
-// OuterPy.cs — python liblzma fallback for the OUTER stream (RomWriter step 6, branch d).
-//
-// The factory-exact C# encoder (Lzma7zEnc) is required for INNER image surgery, but for
-// the outer stream python's liblzma compresses ~34 KB better on the Z890 (7,002,432 vs
-// 7,036,761 marked), which is the difference between GROWN+shift (FLOP-4F risk: stale
-// vendor u32 refs) and gap mode with zero movement. V12b — python marked outer + FF gap,
-// everything else stock bytes — BOOTED and showed the purple background (md5 687fa182,
-// hardware-confirmed 2026-12-19). This wraps that exact recipe:
-//
-//   lzma.compress(blob, FORMAT_RAW, FILTER_LZMA1 lc/lp/pb/dic from the section header)
-//   -> end-marked stream -> [props][dict LE32][usize LE64][stream] framed header, built
-//   byte-faithfully (dic copied raw from the original header, no kDictMask rounding).
-//
-// The embedded script verifies before C# trusts the bytes: capped decode == blob, and an
-// uncapped decode must reach eof (end marker present — the gap-mode decoder contract).
-// Python discovery: python, python3, py — probed once per process, cached.
+// Python liblzma fallback for the OUTER stream (RomWriter step 6, branch d). It can compress better
+// than Lzma7zEnc, which can keep the save in gap mode instead of shifting later bytes. Inner image
+// work still needs Lzma7zEnc.
+// Produces [props][dict LE32][usize LE64][end-marked stream], with dic copied raw from the original
+// header.
+// The embedded script checks its output first: capped decode == blob, and an uncapped decode must
+// reach eof (end marker present). Python is looked up once: python, python3, py.
 
 namespace BiosEditor;
 
@@ -44,9 +35,8 @@ static class OuterPy
     static bool _probed;
     static string _probeLog = "";
 
-    /// <summary>Try to encode the whole blob with python liblzma. framed = 13-byte header +
-    /// end-marked stream; succeeds only when framed.Length <= maxFramed AND the script's
-    /// self-verification passed. Never throws.</summary>
+    /// <summary>Encode the whole blob with python liblzma. True only when framed.Length <= maxFramed
+    /// AND the script's self-check passed. Never throws.</summary>
     public static bool TryEncode(byte[] blob, int lc, int lp, int pb, uint dic, int maxFramed,
         out byte[] framed, out string note)
     {

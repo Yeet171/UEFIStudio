@@ -3,41 +3,20 @@ using System.Numerics;
 
 namespace BiosEditor;
 
-/// <summary>
-/// LZMA1 encoder — exact mirror of LzmaDecoder (the format spec).
-///
-/// Contract (settled against LzmaDec.c + LzmaEnc.c + the project decoder + 7-Zip):
-///  - Range encoder: SDK form. ShiftLow verbatim (ulong Low, cache/cacheSize carry
-///    propagation), branch-version RC_BIT, RC_NORM after EVERY bit (including direct
-///    bits), FlushData = 5x ShiftLow, EncodeDirectBits MSB-first.
-///  - Probability layout identical to LzmaDecoder (A_* constants), init 1024,
-///    ushort[1984 + (0x300 << (lc+lp))].
-///  - Reverse trees (align + specPos): UNIFIED REV_BIT-form mirror —
-///      idx = startIdx; m = 1;
-///      for k = 0..numBits-2: b = (V >> k) & 1 (LSB-FIRST, first bit = weight 1);
-///          EncodeBit(base + idx, b); idx += (b == 0 ? m : 2*m); m <<= 1;
-///      EncodeBit(base + idx, (V >> (numBits-1)) & 1);   // last bit: no idx update
-///    Align: base=A_Align, startIdx=1, V=align(0..15), numBits=4.
-///    specPos tree case: base=A_SpecPos, startIdx=1+baseB, V=T-baseB, numBits=ndb.
-///  - Len trees (low/mid/high): plain binary descent i=(i<<1)+b, MSB-first.
-///  - posSlot Tree6 + direct-bits direct case: slot formula verified contiguous
-///    (slot12:[64,95] 13:[96,127] 14:[128,191] 15:[192,255]).
-///  - Rep-distance selection: D==reps[0] -> IsRepG0=0 (+IsRep0Long 0=short/1=len);
-///    D==reps[1] -> IsRepG0=1,IsRepG1=0, rotate reps[1]<->reps[0]; reps[2]/[3] untouched;
-///    D==reps[2] -> rotate reps[2]->[1]->[0]; reps[3] untouched; D==reps[3] -> full rotation.
-///    All rep bit indices use the OLD state. Short rep = len 1, no len tree, state=old<7?9:11.
-///  - New-match tail state: state = oldS<7 ? 7 : 10.
-///  - End marker: IsMatch=1, IsRep=0 (old state), new-match len tree (A_LenCoder) treeVal=0,
-///    Tree6(slot=63) at A_PosSlot+0, 26 direct all-ones bits, align all-ones.
-///  - checkDicSize is NOT needed by the encoder: only affects (a) the literal-context
-///    gate (equiv. pos != 0) and (b) distCheck at the match tail (satisfied by
-///    construction since D <= min(pos, dicSize)).
-///  - Framing: [props][dict LE32][usize LE64][raw LZMA1 stream] — byte-identical to
-///    the 7-Zip .lzma container, and to the ROM section payload.
-///  - Matcher: greedy hash chain (4-byte Fibonacci hash, insert-after-scan so head<pos,
-///    MaxChain cap with early exit when bestLen==maxLen, min match len 2, D <= min(pos,dicSize),
-///    rep0-short fallback when no match >= 2 and input[pos]==input[pos-reps[0]]).
-/// </summary>
+/// <summary>LZMA1 encoder, the exact mirror of LzmaDecoder.
+/// - Range encoder: SDK form; RC_NORM after EVERY bit, FlushData = 5x ShiftLow, direct bits MSB-first.
+/// - Probability layout as in LzmaDecoder (A_* constants), init 1024.
+/// - Reverse trees (align, specPos) take V LSB-FIRST: idx = startIdx, m = 1; encode b at base+idx; idx
+/// += b == 0 ? m : 2*m; m <<= 1. No idx update after the last bit. Align: base A_Align, startIdx 1, 4
+/// bits. specPos: base A_SpecPos, startIdx 1+baseB, V = T-baseB.
+/// - Len trees: plain binary descent, MSB-first.
+/// - Reps: D==reps[g] rotates reps[0..g]; the rest are untouched. All rep bit indices use the OLD
+/// state. Short rep = len 1, no len tree, state = old<7 ? 9 : 11.
+/// - New match: state = old<7 ? 7 : 10.
+/// - End marker: IsMatch=1, IsRep=0, len tree value 0, slot 63, 26 one-bits, align all ones.
+/// - Framing: [props][dict LE32][usize LE64][raw stream].
+/// - Matcher: greedy 4-byte hash chain, capped by MaxChain, min length 2, D <= min(pos, dicSize),
+/// rep0-short fallback.</summary>
 sealed class LzmaEncoder
 {
     // --- probability layout (mirror LzmaDecoder / LzmaDec.c) ---
@@ -128,9 +107,7 @@ sealed class LzmaEncoder
         for (int i = 0; i < 8; i++) b[off + i] = (byte)(v >> (8 * i));
     }
 
-    // =====================================================================
-    //  Range encoder (SDK LzmaEnc.c:666-731 verbatim ports)
-    // =====================================================================
+    // ---- Range encoder (SDK LzmaEnc.c:666-731) ----
     void ShiftLow()
     {
         uint low = (uint)_low;
@@ -173,14 +150,9 @@ sealed class LzmaEncoder
         }
     }
 
-    // =====================================================================
-    //  Trees
-    // =====================================================================
-    /// <summary>
-    /// Unified REV_BIT-form reverse-tree encode (align + specPos). Bits of V are consumed
-    /// LSB-FIRST: first encoded bit = weight 1 (decoder REV_BIT reads node 1 first, then
-    /// 2+b0, 4+b0+2b1, ...). Verified by trace vs Lzma.cs:352-363 / LzmaDec.c:495-510.
-    /// </summary>
+    // ---- Trees ----
+    // Reverse-tree encode (align + specPos): bits of V are consumed LSB-FIRST, matching the decoder's
+    // REV_BIT (LzmaDec.c:495-510).
     void EncodeRevTree(int baseIdx, int startIdx, int numBits, uint V)
     {
         int idx = startIdx;
@@ -244,9 +216,7 @@ sealed class LzmaEncoder
         }
     }
 
-    // =====================================================================
-    //  Symbol encoding
-    // =====================================================================
+    // ---- Symbol encoding ----
     void EncodeLiteral(int posState, int pos, byte b)
     {
         EncodeBit(A_IsMatch + posState + (int)_state, 0);   // decoder: literal path starts with IsMatch=0
@@ -286,10 +256,8 @@ sealed class LzmaEncoder
         _pos++;
     }
 
-    /// <summary>
-    /// Encode a repeat of _reps[g] (D = _reps[g]) with totalLen >= 1.
-    /// totalLen == 1 → short rep (no len tree, no rotation). Handles rotation + state.
-    /// </summary>
+    /// <summary>Encode a repeat of _reps[g] with totalLen >= 1 (1 = short rep: no len tree, no
+    /// rotation). Handles rotation and state.</summary>
     void EncodeRep(int posState, int g, uint totalLen)
     {
         uint oldState = _state;
@@ -379,9 +347,7 @@ sealed class LzmaEncoder
         EncodeRevTree(A_Align, 1, kNumAlignBits, 15);     // align all-ones
     }
 
-    // =====================================================================
-    //  Matcher (greedy hash chain) + main loop
-    // =====================================================================
+    // ---- Matcher (greedy hash chain) + main loop ----
     static int Compare(byte[] a, int pos, int cand, int maxLen)
     {
         int len = 0;

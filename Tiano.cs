@@ -1,33 +1,12 @@
-// Provenance: port of UEFITool common/compression/tiano.cpp (c) 2015 Nikolaj Schlej, BSD-2-Clause. See THIRD-PARTY-NOTICES.txt item 3.
-// Tiano.cs — C# port of UEFITool's Tiano / EFI 1.1 UNPACK side (common/compression/tiano.cpp),
-// ported via the verified Python prototype C:\ai\uefitool\diag\tiano.py (census-verified on the
-// 20-ROM sample matrix: 179 Tiano + 79 EFI1.1 sections, byte-exact vs UEFIExtract reports).
-//
-// Decodes:
-//   - type-0x01 Compressed sections with ctype=1 (EFI_STANDARD):
-//       [ulen u32][ctype u8][packedSize u32][dataSize u32][packed...]
-//   - A31280AD GUID-defined compressed sections (body = the 8+ bytes after DataOffset).
-//
-// Format detection (tiano.cpp findAlgorithm): try both formats
-// (EFI1.1: 4-bit distance count field / 8KB window; Tiano: 5-bit / 512KB), pick the one
-// that is undamaged; tie-break on "ends like packed" (packer leaves 8..15 bits); both
-// damaged -> the one that got further; both fit with no signal -> the re-pack test
-// (tiano.cpp:990-992: the format whose Pack reproduces the stream wins, Tiano otherwise).
-//
-// Pack side: TianoPack.cs (BitWriter/HuffmanWriter/MatchFinder/Packer/tianoCompress),
-// ported from tiano.cpp:352-1025 and oracle-checked against AMIBCP's TianoCompress.exe
-// (v0.2 Build 2654): byte-identical re-encode, which is what lets RomWriter save ROMs
-// whose target section is Tiano/EFI11 (the 970EX fix).
-//
-// Public surface:
-//   Tiano.Decompress(byte[] rom, int pay, int secEnd, out int algorithm, out string? damage)
-//     pay    - offset of the 8-byte EFI-standard header (packedSize/dataSize)
-//     secEnd - end offset of the section (stream may be shorter than secEnd - pay)
-//     algorithm - 0 = EFI1.1, 1 = Tiano (re-pack test resolves ambiguity)
-//     damage    - null when the stream unpacked cleanly
-//     returns null only when the header is unreadable or nothing unpacked at all.
-//   Tiano.Pack(byte[] data, int algorithm)  (TianoPack.cs)
-//     returns the 8-byte LE header [packedSize][unpackedSize] + packed stream.
+// Provenance: port of UEFITool common/compression/tiano.cpp (c) 2015 Nikolaj Schlej, BSD-2-Clause. See
+// THIRD-PARTY-NOTICES.txt item 3.
+// Tiano / EFI 1.1 UNPACK side (pack side: TianoPack.cs). Decodes:
+// - type-0x01 Compressed sections, ctype=1: [ulen u32][ctype u8][packedSize u32][dataSize
+// u32][packed...]
+// - A31280AD GUID-defined compressed sections (body at DataOffset)
+// Format detection (EFI1.1: 4-bit distance count / 8KB window; Tiano: 5-bit / 512KB): try both and
+// take the undamaged one; tie-break on "ends like packed" (8..15 bits left); both damaged -> whichever
+// got further; still tied -> the format whose Pack reproduces the stream, else Tiano.
 using System;
 using System.Text;
 
@@ -308,14 +287,11 @@ static partial class Tiano
         }
     }
 
-    /// <summary>
-    /// Decompress one EFI-standard (ctype=1) or A31280AD stream.
-    /// algorithm: 0 = EFI1.1, 1 = Tiano (ambiguity resolved by the re-pack test, so
-    /// -1 is never returned).
-    /// damage: null = clean. outLen = valid prefix length of the returned buffer
-    /// (the buffer itself is always dataSize bytes; on damage the tail is zeros).
-    /// Returns null only on unreadable header / nothing unpacked.
-    /// </summary>
+    /// <summary>Decompress one EFI-standard (ctype=1) or A31280AD stream. pay = offset of the 8-byte
+    /// packedSize/dataSize header; secEnd = section end (the stream may be shorter).
+    /// algorithm: 0 = EFI1.1, 1 = Tiano. damage: null = clean. outLen = valid prefix of the returned
+    /// dataSize-byte buffer (zeros after damage).
+    /// Returns null only on an unreadable header or nothing unpacked.</summary>
     public static byte[]? Decompress(byte[] rom, int pay, int secEnd,
                                      out int algorithm, out string? damage, out int outLen)
     {

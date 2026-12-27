@@ -1,27 +1,12 @@
-// SuppWhy.cs — readable rendering of suppress-if conditions ("what is this suppressed by?").
-//
-// Condition structure (empirically established from the IFRExtractor ground-truth TXT,
-// m899.bin.0.0.en-US.uefi.ifr.txt, and mirrored by BrowserModel.DetermineSuppStart):
-//   0A 82 SuppressIf | <condition expression> | <body statements> | 29 02 End
-//   * BARE head (ops[i+1] without the 0x80 scope bit — e.g. "EqIdVal 12 06", "True 46 02"):
-//     the condition is EXACTLY ONE op; the body starts at ops[i+2] (the fast path of
-//     DetermineSuppStart). The suppression's own End sits after the body.
-//   * SCOPED head (0x80 bit — e.g. "EqIdVal 12 86", "QuestionRef1 40 84", "Get 2B 87"):
-//     the condition runs until the balance (start 1 for the head, +1 per scope-start op
-//     from i+2, -1 per non-scope End 29 02) hits 0 — the same walk as DetermineSuppStart's
-//     nested path; the body starts right after that closing End.
-// Conditions are FLAT POSTFIX (stack) expressions; the evaluator below rebuilds the tree
-// with per-opcode arities and renders infix with full parentheses plus natural-language
-// phrasings for the common heads ("when 'I2C Channel' is 'I2C3'", "when 'X' is one of …").
-//
-// Referenced questions are frequently HIDDEN numerics with empty prompts defined LATER in
-// the blob (forward refs) — the index below records every question-style op (Qid → kind,
-// prompt id, varstore, offset, OneOf options, enclosing form) so nameless refs still get
-// readable fallback context ("'Q 0x2084' (Numeric, SetupVolatileData+0x0)").
-//
-// Arity table: leaf/unary/binary/ternary per the UEFI HII spec expression grammar. Ops the
-// table does not know (or that leave the stack != 1 after evaluation) fail with a reason —
-// the --suppwhy census counts them so the 97-board sweep can correct the table from evidence.
+// Readable rendering of suppress-if conditions.
+// Structure: 0A 82 SuppressIf | condition | body | 29 02 End.
+// BARE head (no 0x80 scope bit): the condition is exactly one op; the body starts at ops[i+2].
+// SCOPED head: the condition runs until the scope balance hits 0 (start 1, +1 per scoped op from i+2,
+// -1 per End); the body starts after that End. Same walk as BrowserModel.DetermineSuppStart.
+// Conditions are flat postfix; the evaluator rebuilds the tree from per-opcode arities (UEFI HII spec)
+// and renders infix. Unknown ops, or a final stack != 1, fail with a reason that --suppwhy counts.
+// Referenced questions are often hidden, unnamed and defined LATER, so every question op is indexed to
+// give nameless refs a readable fallback.
 namespace BiosEditor;
 
 // ---------------------------------------------------------------- index
@@ -384,9 +369,8 @@ static class SuppWhy
     }
 
     // ---- infix rendering ----
-    // Roles: the tree ROOT gets natural-language phrasings ("always", "when 'X' is …");
-    // Pred children render their predicate text ("'X' ≠ 0", "'X' == v"); Val children
-    // render their operand text (numbers, "'X'", "VS 'Setup'@0x12").
+    // Root gets natural-language phrasing; Pred children render predicate text ("'X' == v"); Val
+    // children render operand text (numbers, "'X'", "VS 'Setup'@0x12").
     const int Root = 2, Pred = 1, Val = 0;
 
     static string Render(SWNode n, int role, SuppWhyIndex idx, Func<ushort, string> resolve, int preferPkgOff, Result r)

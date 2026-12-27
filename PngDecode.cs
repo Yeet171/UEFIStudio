@@ -1,16 +1,7 @@
-// PngDecode.cs — GDI+-free PNG pixel decode for the image-swap rescue ladder.
-//
-// Why this exists: GDI+'s PNG round-trip (Image.FromStream -> DrawImage -> LockBits) stores
-// pixels premultiplied and un-premultiplies with rounding on readback, so RGB is distorted at
-// semi-transparent pixels (Z890 probe: 56% of bytes differed on a 26x27 icon - (112,220,255,0)
-// came back (0,0,0,0), (4,246,255,9) came back (0,254,254,9)). The distorted scanlines cost the
-// manual encoder ~85% more deflate than the file's true pixels (1,289 B vs 695 B on one icon),
-// which alone pushed rescue candidates past the stream floor. Decoding the IDAT directly hands
-// PngEncode the file's exact bytes: faithful colors AND maximum compressibility.
-//
-// Scope: non-interlaced, bit depth 8 or 16 (16 -> high byte), color types 0/2/3/4/6, PLTE and
-// tRNS honored. Everything else (Adam7, sub-8-bit depths, corrupt streams) returns false and the
-// caller keeps the GDI+ path, so unsupported formats degrade to the old behavior, never fail.
+// PNG pixel decode without GDI+, whose round-trip premultiplies alpha and distorts RGB at
+// semi-transparent pixels (and makes the result compress worse).
+// Scope: non-interlaced, 8 or 16 bit (16 -> high byte), color types 0/2/3/4/6, PLTE and tRNS. Anything
+// else returns false and the caller uses GDI+.
 
 using System.IO.Compression;
 

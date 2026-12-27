@@ -1,22 +1,9 @@
-// FormBrowser.cs — IFR browser model: parses decoded setup-blob op streams into
-// forms / questions / options / suppressions, and materializes edit splices.
-// Pure model — no WinForms.
-//
-// Provenance: ORIGINAL implementation. The parsing rules (R1–R13 below) were
-// derived from the binary IFR op format (IfrParser op fields + UEFI HII spec)
-// and validated against two independent references:
-//   * IFRExtractor ground-truth TXT (e.g. the 84 named VarStores rule R11),
-//   * boringboredom/UEFI-Editor site behavior, cross-checked in node
-//     (diag/scope_sim.mjs): 297 unique forms incl. 0x2710, 2855 closed
-//     suppressions, 9349 questions, 84 var stores, empty scope stack at
-//     package end, menu 20/22.
-// The site is a behavioral cross-check only — no code is translated from it
-// (upstream has no license file; inspired-by credit lives in README.txt).
-//
-// Rules marked [BYTES] feed the save path (BSupp.Start/End -> Splicer); the
-// rest shape the browse tree only. Rules marked [CORPUS] are corpus-validated
-// behaviors that LOOK odd but are load-bearing: changing them changes output
-// bytes on real boards (the 97-board sweep is the regression gate).
+// IFR browser model: parses setup op streams into forms, questions, options and suppressions, and
+// materializes edit splices. No WinForms.
+// Original implementation, checked against IFRExtractor output and the behaviour (not code) of
+// boringboredom/UEFI-Editor.
+// Tags on the rules below: [BYTES] feeds the save path; [CORPUS] looks odd but is validated on real
+// boards, so changing it changes output bytes.
 
 namespace BiosEditor;
 
@@ -38,13 +25,8 @@ sealed class BlobDoc
     public readonly List<BlobEdit> Edits = new();
     public readonly string Desc;
 
-    // ROM write-back mapping (set at bind time by HiiEditorForm.BindCompanionMaps when
-    // the blob was carved out of an LZMA-decoded ROM section): SaveRom re-inserts Work
-    // into that section, so companion edits — menu retargets (AMITSE form ids),
-    // fingerprint bytes — reach the saved image instead of dying with the session.
-    // SecRomOff < 0 or !CanRomWrite => the section is not mappable (raw/non-LZMA
-    // section, or inner-file candidate with no two-level chain) and the edits stay
-    // blob-export-only, exactly like the pre-write-back behavior.
+    // ROM write-back mapping, set by HiiEditorForm.BindCompanionMaps, so SaveRom can re-insert
+    // companion edits into their section. SecRomOff < 0 or !CanRomWrite = blob export only.
     public int SecRomOff = -1;
     public int DecOff;
     public bool CanRomWrite;
@@ -85,20 +67,13 @@ sealed class SpliceEvent
 
 static class Splicer
 {
-    // Materialize work bytes with splice events applied. Events act on ORIGINAL coordinates.
-    // Order: ascending Off; at equal Off, deletes (Prev.Length>0) run before inserts.
-    // Returns the new bytes plus warnings (prev-byte mismatch, overlap, out of range).
+    // Apply splice events (offsets in ORIGINAL coordinates) in ascending order; at equal offsets
+    // deletes run before inserts. Returns the bytes and any warnings.
     public static (byte[] Bytes, List<string> Warnings) Materialize(byte[] work, List<SpliceEvent> events)
         => Materialize(work, events, out _);
 
-    // Two-pass round-trip support: outOffs[i] = output-coordinate offset at which input
-    // event i acted (-1 if the event was skipped). For an insert event that is where the
-    // inserted bytes landed; for a delete, the output position where the deleted bytes
-    // were. Undoing pass 1 with a second Materialize over the output: an insert event is
-    // undone by a delete event (Prev = inserted bytes) at its outOff; a delete event is
-    // undone by an insert event (Next = deleted bytes) at its outOff. Pass-1 outOffs are
-    // strictly increasing, so pass-2 events never overlap and prev-checks read untouched
-    // M1 bytes — the composition is byte-exact regardless of nesting/order of supps.
+    // outOffs[i] = where event i landed in the output, or -1 if skipped. Applying the inverse events
+    // at those offsets restores the input byte for byte.
     public static (byte[] Bytes, List<string> Warnings) Materialize(byte[] work, List<SpliceEvent> events, out int[] outOffs)
     {
         outOffs = new int[events.Count];
@@ -139,9 +114,8 @@ static class Splicer
         return (ms.ToArray(), warns);
     }
 
-    // R-SPLICE [BYTES]: at save time, every suppression that is unsuppressed and
-    // splicable contributes a pair of events:
-    //   insert 29 02 @ Start   +   delete 29 02 @ End.
+    // R-SPLICE [BYTES]: each unsuppressed, splicable suppression becomes insert 29 02 at Start +
+    // delete 29 02 at End.
     public static List<SpliceEvent> DeriveSplices(BrowserModel m)
     {
         var ev = new List<SpliceEvent>();
@@ -271,22 +245,13 @@ sealed class BrowserModel
     public IfrOp? LastFormSetOp;
     public int FpNull, FpHit, FpMulti;                   // fingerprint statistics
 
-    // ---- R2/R3 [BYTES] — suppression Start offset (where an unsuppressed save
-    // inserts the early-closing 29 02; consumed by Splicer.DeriveSplices).
-    // i = index of the SuppressIf op in the package op list.
-    //   R2 fast path: the condition is a single NON-scope op at i+1 (a bare head,
-    //     e.g. "True 46 02" / "EqIdVal 12 06"); the body therefore starts at i+2,
-    //     so inserting the End there uncovers the whole body:
-    //     Start = ops[i+2].Offset.
-    //   R3 nested path: the condition op at i+1 opens a scope (e.g. "Eq {...} 48 82").
-    //     Balance the condition subtree starting at i+2 with open=1 (presuming the
-    //     scope it opened), counting further scope-starts (+1) and bare Ends (29 02,
-    //     -1); Start = first op after the balance point.
-    //     [CORPUS] Known consequence: on some layouts the balance lands on the
-    //     suppression's own closing End -> Start==End -> CanSplice=false -> an honest
-    //     no-op shell (RomSaveMode counts these as emptyShells). Kept as-is because
-    //     the 97-board corpus validates these starts; a "corrected" balance would
-    //     move splice bytes on those boards.
+    // ---- R2/R3 [BYTES]: suppression Start, where the early 29 02 is inserted. i = index of the
+    // SuppressIf op ----
+    // R2: the condition is one non-scope op at i+1, so Start = ops[i+2].Offset.
+    // R3: the condition at i+1 opens a scope; balance it from i+2 with open=1 (scope starts +1, bare
+    // Ends -1). Start = first op after the balance point.
+    // [CORPUS] On some layouts this gives Start == End, so CanSplice is false and nothing is written.
+    // Do not "correct" the balance.
     internal static int DetermineSuppStart(List<IfrOp> ops, int i)
     {
         if (i + 1 >= ops.Count) return -1;               // no condition op; nothing to anchor on
@@ -324,13 +289,9 @@ sealed class BrowserModel
         return m;
     }
 
-    // ---- fingerprint (R-FP): locate each question's 54-byte setupdata record.
-    // Pattern layout (from the record structure, cross-checked against the site's
-    // getAdditionalData): qid@0(2), pageId@12(2), access@16(1), hsid@20(2),
-    // psid@48(2), failsafe@52(1), optimal@53(1). Site rule: exactly ONE byte-aligned
-    // match wins. v1 = byte-aligned anchored full enumeration (qid+hsid dict anchor,
-    // psid verify). If the null count diverges from ground truth (7), upgrade to a
-    // nibble-accurate scan.
+    // ---- fingerprint (R-FP): find each question's 54-byte setupdata record ----
+    // qid@0(2), pageId@12(2), access@16(1), hsid@20(2), psid@48(2), failsafe@52(1), optimal@53(1).
+    // Accepted only when exactly one byte-aligned match exists.
     public void FingerprintScan(byte[] setupData)
     {
         var anchor = new Dictionary<int, List<BQ>>();
@@ -372,12 +333,9 @@ sealed class BrowserModel
         }
     }
 
-    // ---- menu (R-MENU): AMITSE form-id entries for the browser's top level.
-    // The formSetId pattern = GUID Data4 (8 bytes) of the LAST FormSet in the IFR
-    // blob = blob[FormSetOp.DataOff+8 .. +16). Scan the AMITSE blob for the 8-byte
-    // pattern; on a hit, the le_u16 formId sits at p+8 and the entry offset is p+8;
-    // stride 10 bytes after a hit (record pitch); name = first form (parse order)
-    // with an equal numeric fid; unnamed entries are kept out.
+    // ---- menu (R-MENU): top-level form ids in the AMITSE blob ----
+    // Pattern = GUID Data4 (8 bytes) of the last FormSet. The u16 form id follows it; the record
+    // stride is 10 bytes. Entries without a matching form are dropped.
     public void MenuScan(byte[] amitse)
     {
         var fso = LastFormSetOp;
@@ -403,48 +361,26 @@ sealed class BrowserModel
     }
 }
 
-// ---------------------------------------------------------------- one-package op-stream walk
-//
-// State machine over a single form package's op stream. All rules are corpus-
-// validated (97-board sweep + scope_sim.mjs cross-check); [BYTES] rules feed
-// the save path, the rest shape the browse tree.
-//
-//   R1  [BYTES] One BSupp per bare "0A 82" SuppressIf, Index global across all
-//       packages in parse order. Start from R2/R3; End set when its frame pops.
-//   R2  [BYTES] SuppStart fast path — see BrowserModel.DetermineSuppStart.
-//   R3  [BYTES] SuppStart nested path — see BrowserModel.DetermineSuppStart.
-//   R4  The Form flushed at a Form-frame End is the MOST RECENT Form op
-//       (curForm), not necessarily the one that opened the frame; an unscoped
-//       Form op replaces curForm but never opens a frame, so it is only ever
-//       flushed by a later Form frame's End (or never).
-//   R5  A question frame's End flushes the most recent question OF THAT KIND
-//       (curNum/curCB/curOne/curStr) into curForm, else counts an orphan.
-//       Same-kind nesting therefore re-flushes/loses — [CORPUS], validated.
-//   R6  A question created while k SuppressIf frames are open belongs to ALL k
-//       (both directions: q.Supps and supp.Questions).
-//   R7  OneOfOption attaches to the most recent OneOf of the package (curOne —
-//       may be stale across closed frames), gated on the innermost TYPED frame
-//       being OneOf or SuppressIf. Plain scopes are invisible to the gate.
-//   R8  Default writes DefaultId/DefaultVal into the persistent question of
-//       the kind named by the innermost typed frame (Numeric/CheckBox/OneOf
-//       only), and only when such a frame is open.
-//   R9  [BYTES] Every scope-started op pushes a frame (typed or Plain); a bare
-//       "29 02" End pops the innermost frame and dispatches on its kind; "29 82"
-//       is inert; a pop on an empty stack is inert. A SuppressIf pop closes the
-//       innermost still-open suppression (openSupps LIFO): End = this op's offset.
-//   R10 Ref is a question but never a typed frame; it attaches to curForm
-//       immediately (or orphans) and records target->source fids for R10b.
-//       (No scoped Ref exists in the corpus — validated — so a scoped Ref would
-//       only push a Plain frame.)
-//   R10b After each package's walk, every recorded Ref target fid gains the
-//       source form in ReferencedIn (dedup), matched across all forms parsed
-//       so far.
-//   R11 Only bare VarStore (0x24) is recorded as a VsRec; VarStoreEfi (0x26) is
-//       deliberately NOT recorded — it carries an extra Attributes field and
-//       counting it would double stores / collide VsIds. Ground truth: 84
-//       named stores, all 0x24.
-//   R12 The last FormSet op (with a GUID) is remembered for MenuScan.
-//   R13 A suppression never closed keeps End<0 -> not splicable; noted.
+// ---- op-stream walk of one form package ----
+// R1 [BYTES] One BSupp per bare "0A 82" SuppressIf, indexed globally in parse order.
+// R2/R3 [BYTES] Start: see DetermineSuppStart.
+// R4 A Form frame's End flushes the MOST RECENT Form op, not necessarily the one that opened it. An
+// unscoped Form replaces curForm without opening a frame.
+// R5 A question frame's End flushes the most recent question of that kind into curForm, else counts an
+// orphan. [CORPUS]
+// R6 A question inside k open SuppressIf frames belongs to all k.
+// R7 OneOfOption attaches to the most recent OneOf, if the innermost typed frame is OneOf or
+// SuppressIf.
+// R8 Default goes to the current question of the innermost typed frame's kind
+// (Numeric/CheckBox/OneOf).
+// R9 [BYTES] Every scoped op pushes a frame. Bare "29 02" pops it; "29 82" and pops on an empty stack
+// do nothing. A SuppressIf pop closes the innermost open suppression: End = this op's offset.
+// R10 Ref is a question but never a typed frame; it attaches to curForm at once. R10b: target forms
+// then list the source in ReferencedIn.
+// R11 Only VarStore (0x24) is recorded. VarStoreEfi (0x26) is skipped on purpose: it would collide
+// VsIds.
+// R12 The last FormSet with a GUID is kept for MenuScan.
+// R13 A suppression never closed keeps End < 0 and is not splicable.
 
 sealed class PkgWalker
 {
@@ -457,9 +393,8 @@ sealed class PkgWalker
     readonly List<BSupp> openSupps = new();   // R1/R9 LIFO of still-open suppressions
     readonly Dictionary<ushort, List<ushort>> refMap = new();  // R10/R10b
 
-    // Persistent "most recent X of the package" state — deliberate (R4/R5/R7/R8),
-    // NOT accidental: the flush/attach rules name the most recent op of a kind,
-    // which can differ from the frame that opened the scope. [CORPUS]-validated.
+    // "Most recent X of the package", needed by R4/R5/R7/R8; it can differ from the op that opened the
+    // frame.
     BForm? curForm;
     BQ? curNum, curCB, curOne, curStr;
 

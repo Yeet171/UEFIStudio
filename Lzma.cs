@@ -1,23 +1,12 @@
-// Provenance: C# port of the LZMA SDK decoder (LzmaDec.c, Igor Pavlov) - public domain. See THIRD-PARTY-NOTICES.txt item 2.
-// Faithful C# port of the LZMA SDK decoder (LzmaDec.c, 2018-02-28, Igor Pavlov, public domain).
-// Mirrors CLzmaDec field-for-field: probabilities at the same absolute offsets (probs array
-// includes the 1664-slot front padding), uint range-coder arithmetic, identical control flow
-// including the early SZ_ERROR_DATA write-back quirks.
-//
-// Public surface:
-//   LzmaDecoder.TryDecode(byte[] rom, int pay, int secEnd) - firmware-section wrapper:
-//     props/usize parsing, dic-size rounding, FINISH_ANY, +4-byte Intel-legacy retry,
-//     partial-output semantics matching Python's LZMADecompressor(FORMAT_RAW).decompress().
-//
-// Documented deviations from the C original:
-//  - C reads p->tempBuf[0..19] (LZMA_REQUIRED_INPUT_MAX = 20) and may over-read adjacent
-//    struct memory on truncated streams; tempBuf is allocated 40 bytes (logical 20) so the
-//    over-read hits zeros, and TryDecode pads the input with 20 zero bytes as well.
-//  - Decoder state is field-based; range/code/dicPos/processedPos/etc. are fields instead of
-//    locals in C. Early SZ_ERROR_DATA paths leave the same mid-function values in the fields
-//    that C leaves stale in *p; the wrapper treats any non-OK status as failure, so this is
-//    unobservable.
-//  - probs is ushort[]; C's CLzmaProb is UInt16/UInt32 by platform.
+// Provenance: C# port of the LZMA SDK decoder (LzmaDec.c, 2018-02-28, Igor Pavlov) - public domain.
+// See THIRD-PARTY-NOTICES.txt item 2.
+// Mirrors CLzmaDec field for field: same absolute prob offsets (including the 1664-slot front
+// padding), uint range-coder arithmetic and control flow.
+// LzmaDecoder.TryDecode(rom, pay, secEnd) is the firmware-section wrapper: header parsing, FINISH_ANY,
+// +4-byte Intel-legacy retry, partial output like Python's FORMAT_RAW decompressor.
+// Deviations: tempBuf is 40 bytes (20 logical) and input is zero-padded, because C may over-read on
+// truncated streams; range/code/dicPos are fields, so error paths may leave mid-function values; any
+// non-OK status is a failure.
 using System;
 
 namespace BiosEditor;
@@ -82,9 +71,8 @@ sealed class LzmaDecoder
     public uint remainLen;          // >274 status codes during init, then pending-match length
     public readonly uint[] reps = new uint[4];
     public uint state;
-    // C declares tempBuf[LZMA_REQUIRED_INPUT_MAX] inside CLzmaDec and over-reads adjacent
-    // struct memory on truncated streams / single-symbol top-up decodes; the extra 20 zero
-    // bytes here make that over-read deterministic (zeros) instead of an IndexOutOfRange.
+    // C over-reads past its 20-byte tempBuf on truncated streams; 20 extra zero bytes make that
+    // deterministic.
     public readonly byte[] tempBuf = new byte[LZMA_REQUIRED_INPUT_MAX * 2];
     public int tempBufSize;
     public uint range;
@@ -139,13 +127,10 @@ sealed class LzmaDecoder
         (ulong)b[off] | ((ulong)b[off + 1] << 8) | ((ulong)b[off + 2] << 16) | ((ulong)b[off + 3] << 24)
         | ((ulong)b[off + 4] << 32) | ((ulong)b[off + 5] << 40) | ((ulong)b[off + 6] << 48) | ((ulong)b[off + 7] << 56);
 
-    // =====================================================================
-    //  Range-coder bit primitives
-    // =====================================================================
+    // ---- Range-coder bit primitives ----
 
-    // Diagnostic: (absolute prob idx, bit) for every GetBit on the real decode path.
-    // The CHECK family (GetBitCheck/DummyCore) is speculative and never updates probs, so
-    // it is deliberately NOT logged. Program.cs maps idx into encoder (tag, off) space.
+    // Diagnostic: (absolute prob idx, bit) for every GetBit on the real decode path. The speculative
+    // CHECK family is not logged. Program.cs maps idx to encoder (tag, off).
     public static Action<int, int>? RcBitLog;
 
     // GET_BIT: returns 0/1. Reads ttt BEFORE normalize (C macro order).
@@ -235,10 +220,9 @@ sealed class LzmaDecoder
         return i - 0x40;
     }
 
-    // =====================================================================
-    //  DecodeReal (LzmaDec.c:217-586).  limit = absolute output limit in dic.
-    //  Input: bufArr[bufPos..bufLimitPos).  Returns 0 = SZ_OK, 1 = SZ_ERROR_DATA.
-    // =====================================================================
+    // ---- DecodeReal (LzmaDec.c:217-586) ----
+    // limit = absolute output limit in dic; input is bufArr[bufPos..bufLimitPos). Returns 0 = SZ_OK, 1
+    // = SZ_ERROR_DATA.
     public int DecodeReal(uint limit)
     {
         byte[] dic = this.dic;
@@ -322,9 +306,8 @@ sealed class LzmaDecoder
                 }
                 else if (GetBit(A_IsRepG1 + (int)state) == 0)
                 {
-                    // rep1 case (C: LzmaDec.c:345-349, 367-368): ONLY rep1=rep0; rep0=distance.
-                    // rep2 / rep3 must stay UNTOUCHED (the old code overwrote reps[2] here,
-                    // corrupting rep history — latent while all reps equal 1 at stream start).
+                    // rep1 case (LzmaDec.c:345-349, 367-368): only rep1=rep0 and rep0=distance;
+                    // rep2/rep3 must stay untouched.
                     repG = 1;
                     distance = reps[1];
                     reps[1] = reps[0];
@@ -483,9 +466,7 @@ sealed class LzmaDecoder
         return lenHi + kLenNumLowSymbols * 2;
     }
 
-    // =====================================================================
-    //  WriteRem (LzmaDec.c:588-614)
-    // =====================================================================
+    // ---- WriteRem (LzmaDec.c:588-614) ----
     public void WriteRem(uint limit)
     {
         if (remainLen != 0 && remainLen < kMatchSpecLenStart)
@@ -510,9 +491,7 @@ sealed class LzmaDecoder
         }
     }
 
-    // =====================================================================
-    //  DecodeReal2 (LzmaDec.c:624-650)
-    // =====================================================================
+    // ---- DecodeReal2 (LzmaDec.c:624-650) ----
     public int DecodeReal2(uint limit)
     {
         do
@@ -531,12 +510,8 @@ sealed class LzmaDecoder
         return 0;
     }
 
-    // =====================================================================
-    //  TryDummy (LzmaDec.c:660-850): lookahead decode of ONE symbol without
-    //  committing state.  Returns DUMMY_LIT(1)/DUMMY_MATCH(2)/DUMMY_REP(3),
-    //  or 0 (DUMMY_ERROR) on input exhaustion.  probs are never written;
-    //  range/code/buffer position are saved and restored.
-    // =====================================================================
+    // ---- TryDummy (LzmaDec.c:660-850): decode ONE symbol ahead without committing state ----
+    // Returns DUMMY_LIT(1)/DUMMY_MATCH(2)/DUMMY_REP(3), or 0 (DUMMY_ERROR) when input runs out.
     const int DUMMY_LIT = 1, DUMMY_MATCH = 2, DUMMY_REP = 3;
 
     public int TryDummy(byte[] arr, int pos, int len)
@@ -748,9 +723,7 @@ sealed class LzmaDecoder
         return len + offset;
     }
 
-    // =====================================================================
-    //  DecodeToDic (LzmaDec.c:875-1019)
-    // =====================================================================
+    // ---- DecodeToDic (LzmaDec.c:875-1019) ----
     public SRes DecodeToDic(int dicLimit, byte[] src, int srcStart, int srcLen,
         ELzmaFinishMode finishMode, out ELzmaStatus status, out int srcLenUsed)
     {
@@ -761,9 +734,8 @@ sealed class LzmaDecoder
 
         if (remainLen > kMatchSpecLenStart)
         {
-            // range-coder init (C: LzmaDec.c:883-914): first byte must be 0, next 4 bytes
-            // are the init code (assembled big-endian). Fill ONLY RC_INIT_SIZE=5 bytes —
-            // the remaining input must stay in src for the main decode loop.
+            // Range-coder init (LzmaDec.c:883-914): first byte 0, then a 4-byte big-endian code. Take
+            // ONLY 5 bytes; the rest must stay in src for the main loop.
             for (; inSize > 0 && tempBufSize < RC_INIT_SIZE; )
             {
                 tempBuf[tempBufSize++] = src[srcPos++];
@@ -901,10 +873,8 @@ sealed class LzmaDecoder
         return SRes.Ok;
     }
 
-    // =====================================================================
-    //  DecodeToBuf (LzmaDec.c:1022-1060): chunked output so the dic can wrap
-    //  when the requested output exceeds dicBufSize (needed: usz can be ~33 MB).
-    // =====================================================================
+    // ---- DecodeToBuf (LzmaDec.c:1022-1060): chunked, so the dic can wrap when the output exceeds
+    // dicBufSize ----
     public SRes DecodeToBuf(byte[] dest, int destStart, int outSize, byte[] src, int srcStart,
         int srcLen, ELzmaFinishMode finishMode, out ELzmaStatus status,
         out int destLenUsed, out int srcLenUsed)
@@ -954,16 +924,13 @@ sealed class LzmaDecoder
         }
     }
 
-    // =====================================================================
-    //  Firmware-section wrapper
-    // =====================================================================
-    // Decodes one LZMA-compressed FFS section payload from a ROM image.
-    //   pay    - offset of the compressed payload (right after the 13-byte section header)
-    //   secEnd - end offset of the section (the stream may be shorter than secEnd - pay - 13)
-    // Returns the decompressed bytes, or null if the stream is not decodable LZMA.
-    // The stream is padded with 20 zero bytes: C relies on adjacent heap memory there.
-    // Diagnostics: partial output of the last FAILED TryDecode attempt (valid only while
-    // the failure is inside the first dic chunk, i.e. dicPos never wrapped).
+    // ---- Firmware-section wrapper ----
+    // Decodes one LZMA-compressed FFS section payload.
+    //   pay    - payload offset, right after the section header
+    //   secEnd - section end (the stream may stop earlier)
+    // Returns the bytes, or null if not decodable.
+    // LastPartial (diagnostic): partial output of the last FAILED TryDecode, valid only if dicPos
+    // never wrapped.
     public static byte[]? LastPartial;
     public static int LastPartialUsed;
     /// <summary>Optional per-symbol trace (debug). One line per decoded symbol.</summary>

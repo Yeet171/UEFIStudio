@@ -1,13 +1,7 @@
-// HiiEditorForm.Browser.cs — Form Browser overlay (WinForms; UX inspired by
-// boringboredom/UEFI-Editor, semantics per FormBrowser.cs rules R1-R13).
-//
-// Replicates the boringboredom/UEFI-Editor site experience: pick a form (or a menu
-// entry), see its questions as a human-readable table, edit values in place, toggle
-// suppressions, and save. Write-back targets:
-//   * IFR blob      -> main editor path (ApplyEdit, undoable, part of SaveBlob)
-//   * setupdata     -> _setupDoc (fingerprint access/failsafe/optimal bytes)
-//   * AMITSE blob   -> _amitseDoc (menu-entry formId, 2-byte LE)
-//   * suppressions  -> splice events derived from FLAGS AT SAVE TIME (Splicer)
+// Form Browser overlay (UX inspired by boringboredom/UEFI-Editor; parsing rules in FormBrowser.cs).
+// Write-back:
+//   IFR blob -> ApplyEdit (undoable); setupdata -> _setupDoc (access/failsafe/optimal bytes); AMITSE
+//   -> _amitseDoc (menu form id, u16); suppressions -> splices derived from the flags at save time.
 using System.Text;
 
 namespace BiosEditor;
@@ -25,15 +19,13 @@ sealed partial class HiiEditorForm
     SplitContainer? _bSplit;   // hosts _bNav + _bGrid so the nav pane is user-resizable
     DataGridView? _bGrid;
     TextBox? _bSearch;
+    System.Windows.Forms.Timer? _bSearchTimer;   // debounces keystrokes so a big model isn't re-filtered per char
     ToolStripStatusLabel? _bStat;   // lives in the bottom status strip (was a cramped toolbar label)
     ToolStripLabel? _bTitle;
     readonly Dictionary<ushort, TreeNode> _bFidNodes = new();
 
-    // ---- navigation history (Back/Forward buttons + mouse side buttons) ----
-    // Web-browser semantics over the browser's views: every form/menu view a user lands
-    // on is pushed; navigating from a mid-history position drops the forward branch;
-    // consecutive identical views are not re-pushed. Entries hold BForm references from
-    // the CURRENT model only — BrowserBuildModel/BrowserTeardown clear the history.
+    // ---- navigation history (Back/Forward and mouse side buttons) ----
+    // Entries hold BForms of the current model, so BrowserBuildModel and BrowserTeardown clear it.
     sealed class BNavEntry
     {
         public bool Menu;              // true = menu view, false = form view
@@ -45,10 +37,7 @@ sealed partial class HiiEditorForm
     bool _bHistNav;                    // replay in progress — pushes suppressed
     ToolStripButton? _bBackBtn, _bFwdBtn;
 
-    // ---- suppression-dependency pane ("why is this hidden, and what does it depend on?") ----
-    // Sits under the question grid inside the browser: selecting a question row shows each
-    // suppression's state + readable condition + clickable "depends on" links that navigate
-    // the browser to the referenced question's form (and focus its row).
+    // ---- suppression-dependency pane under the question grid ----
     Panel? _bDepPanel;
     Ui.PaneHeader? _bDepHdr;
     FlowLayoutPanel? _bDepFlow;
@@ -62,9 +51,8 @@ sealed partial class HiiEditorForm
         if (_bPanel.Visible) BrowserRefreshNav();
     }
 
-    // Tear down the browser panel + model for a document swap (LoadNew): the model was
-    // built over the OLD blob, so nothing survives except the shell. _bStat lives in the
-    // status strip (not the panel) — clear its text; the label itself is reused.
+    // Drop the panel and model when a new blob is loaded. The _bStat label lives in the status strip
+    // and is reused.
     void BrowserTeardown()
     {
         if (_bPanel != null)
@@ -72,6 +60,7 @@ sealed partial class HiiEditorForm
             Controls.Remove(_bPanel);
             _bPanel.Dispose(); // disposes _bSplit/_bNav/_bGrid/bar + the search host
         }
+        _bSearchTimer?.Stop(); _bSearchTimer?.Dispose(); _bSearchTimer = null;
         _bPanel = null; _bNav = null; _bSplit = null; _bGrid = null; _bSearch = null; _bTitle = null;
         _bmodel = null; _bCurForm = null; _bMenuView = false;
         _bFidNodes.Clear();
@@ -114,9 +103,7 @@ sealed partial class HiiEditorForm
         _bPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Ui.Bg };
 
         var bar = new ToolStrip { Dock = DockStyle.Top, GripStyle = ToolStripGripStyle.Hidden };
-        // Back/Forward navigation first (web-browser semantics) — recorded in
-        // BrowserShowForm/BrowserShowMenu; mouse side buttons do the same thing
-        // anywhere over the browser (Browser_MouseSideButton).
+        // Back/Forward; the mouse side buttons do the same.
         _bBackBtn = MkBtn("Back", (_, _) => BrowserGoBack(), "Back — previous form/menu view (or mouse side button 1)", UiIcons.Back);
         _bFwdBtn = MkBtn("Forward", (_, _) => BrowserGoForward(), "Forward — next form/menu view (or mouse side button 2)", UiIcons.Forward);
         bar.Items.Add(_bBackBtn);
@@ -129,11 +116,14 @@ sealed partial class HiiEditorForm
         Ui.DarkText(_bSearch);
         _bSearch.BorderStyle = BorderStyle.None; // the frame below draws the border instead
         _bSearch.PlaceholderText = "Search all forms…";
-        _bSearch.TextChanged += (_, _) => BrowserApplySearch();
-        // The search box sits in a 1px frame that lights up cyan on focus — a bare TextBox in a
-        // ToolStrip has no focus affordance, and a bare ToolStripControlHost gets squeezed to a
-        // few px whenever the bar's items overflow (the stats that used to overflow this bar now
-        // live in the status strip; the fixed host size is belt-and-braces).
+        // Debounce: re-filtering the whole model on every keystroke stutters on large ROMs
+        // (thousands of questions). Coalesce bursts of typing into one pass ~150 ms after the
+        // last key. The search still feels instant but no longer rebuilds per character.
+        _bSearchTimer = new System.Windows.Forms.Timer { Interval = 150 };
+        _bSearchTimer.Tick += (_, _) => { _bSearchTimer?.Stop(); BrowserApplySearch(); };
+        _bSearch.TextChanged += (_, _) => { _bSearchTimer?.Stop(); _bSearchTimer?.Start(); };
+        // 1px frame that lights up on focus. The fixed host size stops the ToolStrip squeezing the box
+        // when it overflows.
         var searchFrame = new Panel { BackColor = Ui.Border, Padding = new Padding(1), Margin = new Padding(0) };
         searchFrame.Controls.Add(_bSearch);
         _bSearch.Dock = DockStyle.Fill;
@@ -182,10 +172,8 @@ sealed partial class HiiEditorForm
         _bNav.NodeMouseClick += BrowserNav_NodeMouseClick;
         _bNav.MouseDown += Browser_MouseSideButton;    // XButton1/2 = back/forward
 
-        // The nav tree lives in a SplitContainer: as a fixed Dock=Left tree it had no
-        // resize affordance, so long form names past 320px were ellipsized with no way
-        // to widen. Min sizes + SplitterDistance must wait until layout has sized the
-        // container (the panel starts invisible) — same rule as the main editor split.
+        // Resizable nav tree. Min sizes and SplitterDistance must wait until layout has sized the
+        // container.
         _bSplit = new SplitContainer { Dock = DockStyle.Fill, BackColor = Ui.Bg, SplitterWidth = 5 };
         _bSplit.Panel1.BackColor = Ui.Panel;
         _bSplit.Panel2.BackColor = Ui.Panel;
@@ -264,10 +252,8 @@ sealed partial class HiiEditorForm
         _bNav.BeginUpdate();
         _bNav.Nodes.Clear();
         _bFidNodes.Clear();
-        // Menu root is a REAL hierarchy now: each menu entry nests the form it points at,
-        // and every form nests its Ref targets (the links the firmware actually walks),
-        // so "what leads where" is visible in the tree instead of hidden in the grid.
-        // The flat Forms root stays as the full index + jump target for BrowserJumpToForm.
+        // Menu root: each entry nests the form it points at, and forms nest their Ref targets. The
+        // flat Forms root is the full index and BrowserJumpToForm's target.
         var menuRoot = new TreeNode($"Menu ({_bmodel.Menu.Count})") { Tag = "menu" };
         foreach (var me in _bmodel.Menu)
         {
@@ -285,20 +271,15 @@ sealed partial class HiiEditorForm
             formRoot.Nodes.Add(n);
         }
         _bNav.Nodes.Add(formRoot);
-        // Both roots open by default: a collapsed browser shows two empty root labels and
-        // looks identical to the editor view - the form list IS the content. Nested ref
-        // nodes stay collapsed (the tree would otherwise explode on diamond ref graphs).
+        // Expand both roots; nested refs stay collapsed because ref graphs can be huge.
         menuRoot.Expand();
         formRoot.Expand();
         _bNav.EndUpdate();
         BrowserUpdateStat();
     }
 
-    // Nest one form's Ref questions as child nodes. `path` holds the fids on the current
-    // branch (cycle guard: a target already on the path renders as a dim "cycle" leaf
-    // instead of recursing — forms legitimately reference each other). `seen` de-dupes
-    // multiple Refs to the same target under one parent. Depth cap keeps pathological
-    // ref graphs from building mile-long chains; the node still shows and is clickable.
+    // Nest a form's Ref targets. `path` guards against cycles, `seen` removes duplicates under one
+    // parent, and depth is capped.
     void AddRefBranch(TreeNode parent, BForm fo, HashSet<ushort> path, int depth)
     {
         if (_bmodel == null || depth >= 10) return;
@@ -340,9 +321,7 @@ sealed partial class HiiEditorForm
             case "menu": BrowserShowMenu(); break;
             case BForm fo: BrowserShowForm(fo); break;
             case MenuEntry me:
-                // Show the pointed-at form WITHOUT moving the selection out of the menu
-                // hierarchy (the old jump-to-Forms-root behavior yanked the user out of
-                // the tree context they clicked into).
+                // Show the target form without moving the selection out of the menu tree.
                 BrowserShowForm(_bmodel.Forms.FirstOrDefault(x => x.Fid == me.FormId) ?? _bmodel.Forms[0]);
                 break;
         }
@@ -440,9 +419,8 @@ sealed partial class HiiEditorForm
     {
         if (e.Menu) { BrowserShowMenu(); return; }
         if (e.Form == null) return;
-        // Drag the nav tree along so the back/forward state stays visible there too.
-        // Setting SelectedNode fires AfterSelect synchronously -> BrowserShowForm; only
-        // show directly when the tree cannot carry the selection (fid node missing).
+        // Move the tree selection too; AfterSelect then shows the form. Show it directly only when the
+        // tree has no node for it.
         if (_bNav != null && _bFidNodes.TryGetValue(e.Form.Fid, out var n) && _bNav.SelectedNode != n)
             _bNav.SelectedNode = n;
         else
@@ -457,14 +435,8 @@ sealed partial class HiiEditorForm
         else if (e.Button == MouseButtons.XButton2) BrowserGoForward();
     }
 
-    // ---------------------------------------------------------------- dependency pane
-    //
-    // Selecting a question row renders "why is this hidden (or could it be visible?)"
-    // under the grid: one block per suppression — state line (active/unsuppressed*,
-    // splicable), the readable condition (SuppWhy), and a clickable link per referenced
-    // question. Clicking a link navigates the browser to the target: tree selection
-    // follows, history records the trip, the grid scrolls to and selects the target's
-    // row, and the pane re-renders for it (the chain is followable hop by hop).
+    // ---- dependency pane: per suppression, its state, readable condition and links to the referenced
+    // questions ----
 
     void BrowserGrid_SelectionChanged(object? sender, EventArgs e)
     {
@@ -733,12 +705,8 @@ sealed partial class HiiEditorForm
         }
     }
 
-    // Cross-form search: scans every form's questions AND option texts (the old
-    // filter only applied while a single form was open, so typing from the default
-    // menu view did nothing at all). Results cap at 3000 question rows; the title
-    // carries the match count. Clearing the box restores the view underneath
-    // (BrowserApplySearch), and edits/toggles while searching rebuild via
-    // BrowserRefreshGrid so results never silently revert to a form view.
+    // Search questions and option texts across all forms, capped at 3000 rows. Clearing the box
+    // restores the previous view.
     void BrowserShowSearch(string filter)
     {
         if (_bmodel == null) return;
@@ -823,15 +791,12 @@ sealed partial class HiiEditorForm
         if (q.VsName.Length > 0 || q.VarOff != 0) sb.Append($"{(sb.Length > 0 ? " · " : "")}VS {q.VsName} off 0x{q.VarOff:X4}");
         if (q.DefaultId is ushort di) sb.Append($"{(sb.Length > 0 ? " · " : "")}default id {di}");
         else if (q.DefaultVal is long dv) sb.Append($"{(sb.Length > 0 ? " · " : "")}default {dv}");
-        // Caps live in the dedicated "Range" column now (RangeCellText below) — they used to
-        // be appended here, where long Info strings (VS offset + default id + search-context
-        // prefix) pushed them past the visible cell width.
+        // Caps are shown in the "Range" column (RangeCellText).
         return sb.ToString();
     }
 
-    // The currently-effective cap, at a glance: Numeric min..max in RAW HII units (display
-    // scaling like mV->V is applied by the setup UI on top), String size bounds. Step and
-    // unit notes ride in the cell tooltip; double-clicking the cell opens the caps editor.
+    // Effective cap: Numeric min..max in raw units (the setup UI applies display scaling), or string
+    // size bounds.
     static string RangeCellText(BQ q)
     {
         if (q.Kind == BKind.Numeric && q.GrpSize > 0 && q.G0 is long g0)
@@ -948,11 +913,8 @@ sealed partial class HiiEditorForm
         DialogResult dr = dlg.ShowDialog(this);
         if (dr != DialogResult.OK) return;
         ApplyEdit(dataOff, dlg.NewBytes, $"browser: {fieldName} of {Trunc(q.Name, 40)} = {HexU.ToHex(dlg.NewBytes)}");
-        // Mirror the caps fields into the cached model: BrowserShowForm re-renders rows from
-        // the BQ objects parsed at load, so without this the grid would keep showing the old
-        // range until the form is reopened (same mirror-fixup idea as the retarget feature).
-        // Header fields (QuestionId/QueryFlags/...) keep the pre-existing stale-until-reopen
-        // behavior.
+        // Mirror the caps into the cached model so the grid does not show the old range. Header fields
+        // stay stale until the form is reopened.
         if ((fieldName is "Minimum" or "Maximum" or "Step") && q.GrpSize is 1 or 2 or 4 or 8)
         {
             long nv = (long)HexU.Read(_work, dataOff, size);
@@ -1107,16 +1069,9 @@ sealed partial class HiiEditorForm
             : $"Toggled {n} suppression(s) off (splicable only) — they will be unsuppressed at save via 29 02 splice.";
     }
 
-    // ---------------------------------------------------------------- retarget ("change where menus actually take me")
-    //
-    // Two navigation layers, one picker (FormTargetDialog):
-    //   AMITSE menu entries — the u16 at MenuEntry.EntryOff is where the setup menu
-    //     walks to; retargeting rewrites it in _amitseDoc (Save ROM writes it back
-    //     when the AMITSE section is re-encodable).
-    //   IFR Ref questions (0x0F) — RefFid lives at Op.DataOff+11 in the blob; the
-    //     retarget goes through ApplyEdit (undoable, part of SaveBlob/SaveLog).
-    // Both keep the model mirrors in sync (me.FormId/Name, q.Fid, ReferencedIn R10b)
-    // so the grid, nav tree and jump-to-form all follow immediately.
+    // ---- retarget: change where a menu entry or Ref goes ----
+    // AMITSE menu entry: u16 at MenuEntry.EntryOff in _amitseDoc. IFR Ref (0x0F): RefFid at
+    // Op.DataOff+11, through ApplyEdit. Both keep the model mirrors in sync.
 
     void EditMenuFormId(MenuEntry me) => RetargetMenu(me);
 
@@ -1169,12 +1124,8 @@ sealed partial class HiiEditorForm
         BrowserRefreshNav();
     }
 
-    // Undo awareness: byte-undo restores _work/_amitseDoc but NOT the model records that
-    // mirror them (q.Fid / me.FormId + ReferencedIn). Patch the mirrors from the undo'd
-    // Prev bytes so grid/nav never show a stale destination after Ctrl+Z. A full model
-    // rebuild would also fix this, but it would drop every suppression toggle too.
-    // Match guards keep it inert for unrelated edits: exact 2-byte prev, Ref questions
-    // only, offsets exactly DataOff+11 (IFR) or a menu EntryOff (AMITSE).
+    // Undo restores bytes but not the model fields mirroring them, so patch those from the undone Prev
+    // bytes. A full rebuild would drop suppression toggles. Only exact 2-byte Ref/menu offsets match.
     void FixupModelAfterUndo(int off, byte[] prev, bool inAmitse)
     {
         if (_bmodel == null || prev.Length != 2) return;
@@ -1214,9 +1165,8 @@ sealed partial class HiiEditorForm
         if (changed) { BrowserRefreshGrid(); BrowserRefreshNav(); }
     }
 
-    // Attach the bind-time ROM write-back mapping (TryOpen computed it on the companion
-    // candidates) to the docs LoadNew/ctor just created — SaveRom re-inserts edited
-    // companion blobs into their sections so menu retargets reach the flashed image.
+    // Attach the bind-time ROM write-back mapping to the companion docs, so SaveRom can re-insert
+    // their edits.
     public void BindCompanionMaps(HiiEditorForm.AutoCand? setup, HiiEditorForm.AutoCand? amitse)
     {
         if (setup != null && _setupDoc != null)
@@ -1279,14 +1229,9 @@ sealed partial class HiiEditorForm
         menu.Show(g, g.GetCellDisplayRectangle(col, hit.RowIndex, true).Location);
     }
 
-    // ---------------------------------------------------------------- rename (strings)
-    //
-    // A rename rewrites the string's bytes inside its string package (StrRename picks
-    // slot-rewrite vs package-compaction), goes through ApplyEdit (undoable, part of
-    // SaveBlob/SaveLog/Save ROM), then refreshes the edited packages, the resolver and
-    // every model name that resolved from the changed ids. Both modes keep every
-    // package boundary and every IFR offset stable, so suppression splices and the
-    // ROM writer's offset bookkeeping are unaffected.
+    // ---- rename (strings) ----
+    // Rewrites the string in its package through ApplyEdit, then refreshes packages, resolver and
+    // names. Package boundaries and IFR offsets never move.
 
     void BrowserNav_NodeMouseClick(object? sender, TreeNodeMouseClickEventArgs e)
     {
@@ -1360,9 +1305,8 @@ sealed partial class HiiEditorForm
         _statusLabel.Text = $"Renamed str id 0x{id:X4} -> \"{Trunc(plan.NewDisplay.TrimEnd(), 60)}\" ({plan.Detail})";
     }
 
-    // Re-derive string-package parse state for every package the edit region touches,
-    // rebuild the resolver, and refresh all model names. No-op for edits outside
-    // string packages (called from Undo for arbitrary edits too).
+    // Re-parse string packages touched by an edit and refresh all names. No-op elsewhere; Undo calls
+    // it for any edit.
     void ResyncStrings(int editOff, int editLen)
     {
         bool touched = false;
@@ -1417,11 +1361,8 @@ sealed partial class HiiEditorForm
 
     public static class AutoBind
     {
-        // ---- headless bind result ----
-        // Everything the editor's left-pane tree needs, or the reason it cannot bind.
-        // ScanRom is the EXACT GUI pipeline (extracted from TryOpen 2026-12-20 — "the tree
-        // does not work on every bios"), so UEFIStudio.exe --guitree <rom> probes offline
-        // what the auto-open flow would do for any ROM.
+        // ---- bind result: what the editor tree needs, or why it cannot bind. Shared by TryOpen and
+        // --guitree ----
         public sealed class BindResult
         {
             public byte[]? Ifr;
@@ -1432,9 +1373,8 @@ sealed partial class HiiEditorForm
             public string SetupDesc = "";
             public byte[]? Amitse;
             public string AmitseDesc = "";
-            // The AutoCand the companion blob was picked from — carries the write-back
-            // mapping (SecRomOff/DecOff) that Setup/Amitse alone drop. TryOpen turns these
-            // into HiiEditorForm.BindCompanionMaps so SaveRom can re-insert companion edits.
+            // Candidate each companion blob came from; carries the write-back mapping for
+            // BindCompanionMaps.
             public AutoCand? SetupCand;
             public AutoCand? AmitseCand;
             public int SecRomOff = -1;   // chosen candidate's LZMA section in the ROM; -1 => raw section
@@ -1463,11 +1403,8 @@ sealed partial class HiiEditorForm
                     {
                         int start = s.Off + s.DataOffset;
                         int len = (int)s.Size - s.DataOffset;
-                        // Setup-family GUID hits make a section a candidate at ANY size
-                        // (small boards carry <64KB Setup sections); the 64KB floor only
-                        // gates the generic fallback pool. Decoded sections now carry a
-                        // write-back mapping (SecRomOff/DecOff/DecRomStart) like ScanDecoded's,
-                        // so direct LZMA sections (MSI E7A70IMS etc.) can offer Save ROM.
+                        // A Setup-family GUID makes a section a candidate at any size; the 64 KB floor
+                        // only applies to the generic pool.
                         bool guidHit = Guid8(f.Guid) || Guid8(s.Guid ?? "");
                         if (len >= 0 && start >= 0 && start + len <= rom.Length && (len >= 0x10000 || guidHit))
                         {
@@ -1505,10 +1442,8 @@ sealed partial class HiiEditorForm
                 else if (setup == null && (c.FileGuid.StartsWith("FE612B72", StringComparison.OrdinalIgnoreCase) || c.SecGuid.StartsWith("FE612B72", StringComparison.OrdinalIgnoreCase))) { setup = c.Data; setupD = c.Desc; setupC = c; }
                 else if (amitse == null && (c.FileGuid.StartsWith("B1DA0ADF", StringComparison.OrdinalIgnoreCase) || c.SecGuid.StartsWith("B1DA0ADF", StringComparison.OrdinalIgnoreCase))) { amitse = c.Data; amitseD = c.Desc; amitseC = c; }
             }
-            // Among multiple Setup-GUID candidates pick the one with the MOST form
-            // packages ("whatever pattern indicates settings live there") — a lone GUID
-            // hit can be a decoy (nested IFR copies, old-gen variants). Hits are few,
-            // so scoring every one is cheap. Ties keep walk order (first wins).
+            // Among Setup-GUID candidates take the one with the most form packages, since a lone GUID
+            // hit can be a decoy. Ties keep walk order.
             byte[]? ifr = null; AutoCand? ifrC = null; int ifrN = 0; string ifrD = "";
             foreach (var c in ifrHits)
             {
@@ -1556,9 +1491,8 @@ sealed partial class HiiEditorForm
             return res;
         }
 
-        // reuse: the LIVE editor window, when one is already open — the new ROM then
-        // loads INTO it via LoadNew (single-window flow) instead of spawning a second
-        // window. romName: file name of `rom` for the editor's window title.
+        // reuse: the open editor window to load into, instead of creating a second one. romName: file
+        // name for the title.
         public static void TryOpen(Form owner, byte[] rom, FfWalker w, HiiEditorForm? reuse = null, string? romName = null,
             Action<HiiEditorForm>? onOpened = null, Action<string>? onNoBrowser = null)
         {
@@ -1574,9 +1508,8 @@ sealed partial class HiiEditorForm
                     owner.BeginInvoke(() =>
                     {
                         onNoBrowser?.Invoke(why);
-                        // Switch mode: a live editor keeps its document — tell the user WHY
-                        // the file that was just loaded did not take over, instead of
-                        // leaving a silently unchanged pane (reads as "tree did not update").
+                        // Switch mode keeps the current document, so say why the new file did not
+                        // load.
                         if (reuse != null && !reuse.IsDisposed) reuse.NotifyNoBind(romName ?? "the file", why);
                     });
                     return;
@@ -1585,20 +1518,16 @@ sealed partial class HiiEditorForm
                 {
                     try
                     {
-                        // ROM save wiring: enabled only when the chosen blob came from a
-                        // section the writer can actually re-encode (GUID LZMA/HP/MS, or
-                        // Compressed ctype=1 Tiano/EFI1.1 / ctype=2 AMI LZMA; AMD-Zlib and
-                        // LZMAF86 sections have no pack side yet), and the carved work blob
-                        // sits at DecOff inside that section's decoded content.
+                        // Save ROM needs a section type the writer can re-encode (not AMD zlib or
+                        // LZMAF86) and a blob at a known DecOff inside it.
                         bool canRom = false;
                         if (r.SecRomOff >= 0)
                         {
                             var loc = w.LocateSection(r.SecRomOff);
                             canRom = loc != null && RomWriter.ReEncodable(rom, loc.Value.Sec);
                         }
-                        // Companion write-back (setupdata/AMITSE): same re-encodability gate as
-                        // the IFR section, per companion candidate. Inner-file candidates carry
-                        // SecRomOff = -1 (no two-level chain) => they stay blob-export-only.
+                        // Same gate for setupdata/AMITSE. Inner-file candidates have SecRomOff = -1
+                        // and stay export-only.
                         foreach (var cc in new[] { r.SetupCand, r.AmitseCand })
                             if (cc is { SecRomOff: >= 0 })
                             {
@@ -1656,10 +1585,8 @@ sealed partial class HiiEditorForm
         static readonly HashSet<byte> DecTypes = new()
             { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0F, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xFE };
 
-        // Scan a decoded LZMA blob for inner FFS file headers matching DecGuids.
-        // Validation (probed on Z890 OCF: 9 raw prefix hits, only 3 real): size must fit the blob,
-        // file type must be a known FFS type, and State == 0xF8 — a plain size/type check passes
-        // false positives (data references to the same GUID), this triple narrows each GUID to one hit.
+        // Find inner FFS headers matching DecGuids. The size, known type and State == 0xF8 checks
+        // together reject data references to the same GUID.
         static void ScanDecoded(byte[] d, int romStart, int secRomOff, List<AutoCand> outC)
         {
             var iw = new FfWalker(d); // sub-walker over the decoded blob for inner-file section walks
@@ -1689,17 +1616,9 @@ sealed partial class HiiEditorForm
                         DecOff = i,
                         SecRomOff = secRomOff,
                     });
-                    // Inner compressed sections: Z17EX47.51's inner Setup IFR lives in
-                    // AMI-LZMA-compressed sections INSIDE the blob — the carved raw file
-                    // bytes are LZMA garbage to HiiScan, so the file GUID hit scored 0 forms
-                    // and the board no-bound. Walk the inner file's sections and offer every
-                    // decoded section as its own candidate. Added AFTER the raw candidate (and
-                    // after all AddVol candidates) so boards that already bind keep their
-                    // exact winner: form-count scoring replaces only on strictly more forms,
-                    // ties keep walk order. Write-back: the two-level chain (blob section ->
-                    // inner file -> inner section) is not implemented in the ROM-save path
-                    // yet, so these carry SecRomOff = -1 — tree/bind works, Save ROM stays
-                    // disabled for them (honest limitation, same as AMD-Zlib sections).
+                    // Offer each decoded section of the inner file as its own candidate, after the raw
+                    // ones so existing winners keep ties. ROM write-back through two levels is not
+                    // implemented, so SecRomOff = -1 and Save ROM stays off.
                     foreach (var sec in iw.WalkFileSections(i, hdr, (uint)size))
                         if (sec.Decoded != null && sec.Decoded.Length > 0)
                             outC.Add(new AutoCand
@@ -1718,9 +1637,8 @@ sealed partial class HiiEditorForm
     }
 }
 
-// Text-entry dialog for renames: shows the current string's package/slot budget and
-// live byte counts for the typed text in both encodings (the slot fits when the
-// encoding's byte count + terminator <= slot; longer names compact the package).
+// Rename dialog: shows the slot budget and live byte count; names longer than the slot compact the
+// package.
 sealed class RenameDialog : Form
 {
     public string NewText { get; private set; } = "";
@@ -1816,11 +1734,8 @@ sealed class SuppDetailDialog : Form
     }
 }
 
-// Destination picker for retargets ("change where menus actually take me"). Lists every
-// form of the browser model (id + resolved title + question count + inbound-ref count)
-// with a live filter, and a raw-hex-id fallback for destinations outside the model
-// (nested/foreign formsets). The current destination is preselected. OK precedence:
-// the raw-id box (when it parses as 1-2 hex bytes) beats the selected grid row.
+// Retarget picker: filterable list of forms plus a raw hex id for targets outside the model. A valid
+// raw id beats the selected row.
 sealed class FormTargetDialog : Form
 {
     public ushort TargetFid { get; private set; }

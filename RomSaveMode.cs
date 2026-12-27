@@ -1,43 +1,17 @@
-// RomSaveMode.cs — headless end-to-end test for ROM rebuilding (--romsave).
-//
-//   UEFIStudio.exe --romsave <rom> [--sec=0xOFF] [--k=N] [--out=dir]
-//
-// Target = --sec, else the largest decoded LZMA section (F4b: blob1 32.7 MB is the
-// largest but is not an inner FV at +0x10; --sec=0x30B30A8 targets the image blob).
-//   970EX-class retarget: if that largest section's blob is a non-editable container -
-//   a spurious inner FV with no Setup GUID inside and 0 HII form packages (970EX's
-//   PE-blob asset store, where a "_FVH" string inside PE code walks as a 1-file FV), or
-//   no inner FV at all with 0 form packages (F4b's image blob) - the ladder retargets
-//   to the outer Setup file's largest decoded section, the same preference the GUI
-//   AutoBind applies (most HII forms wins). If no Setup-GUID file exists at all (F4b's
-//   DUO-X layout hides Setup under a driver file), the retarget falls back to the
-//   most-HII-form re-encodable section anywhere. --sec is never retargeted.
-// Three ladders:
-//   L1 no edits:      Rebuild(rom, sec, decoded, 0, []) -> saved ROM re-walks to a
-//                     byte-identical decoded blob; bytes outside the FV body verbatim;
-//                     section/file sizes == rebuild arithmetic; next file shifted by
-//                     Align8; tail fill uniform; image length preserved.
-//   L2 splices only:  carve the Setup file (GUID 899407D7) like AutoBind does, build a
-//                     BrowserModel, unsuppress K splicable supps -> saved ROM decodes
-//                     byte-exact to Materialize(decoded, evs); inner re-walk size
-//                     fields == baseline + INDEPENDENTLY attributed deltas; re-parse of
-//                     the re-carved Setup keeps form/question/supp counts (the
-//                     BrowserMode test-5 pattern) and splittable drops.
-//   L3 edits+splices: same-size byte flips in the carve + K toggles -> decode ==
-//                     Materialize(full, evs) (mechanical check of placement+encode).
-//
-// Container-class fallback (E7A70IMS.170 / ROG-MAXIMUS-X-APEX 2701): those decoded
-//   blobs are [u32][PE32 image] with no _FVH anywhere, so WalkInnerFv finds no inner
-//   volume. If the blob carries HII form packages the ENTIRE blob becomes the carve
-//   (carveOff=0) and only L2's inner-structure checks are skipped; with zero form
-//   packages just L1 runs (noedit artifact). GUI Save ROM always worked on these
-//   blobs via the blob-level AutoBind path - this brings --romsave to parity.
-//
-// Net-delta note: each unsuppress splice pair (insert 29 02 + delete 29 02) is length
-// neutral, so the L2/L3 decoded blobs keep the original size; the section/file
-// size-change arithmetic is exercised by the re-encode itself — L1 with Lzma7zEnc is
-// byte-exact vs factory on the verified boards (payload size unchanged), while L2/L3
-// payloads shift by a few hundred bytes because the spliced/edited content differs.
+// Headless end-to-end test for ROM rebuilding.
+// UEFIStudio.exe --romsave <rom> [--sec=0xOFF] [--k=N] [--out=dir]
+// Target = --sec (never retargeted), else the largest decoded LZMA section. If that is a non-editable
+// container (no Setup file and 0 HII form packages), retarget to the outer Setup file's largest
+// decoded section, else to the re-encodable section with the most HII forms.
+// L1 no edits: decoded blob byte-identical, bytes outside the FV verbatim, sizes match the rebuild
+// arithmetic.
+// L2 splices only: unsuppress K suppressions; decode equals Materialize(decoded, evs), inner size
+// fields match independently attributed deltas, re-parse keeps form/question counts.
+// L3 edits + splices: same-size byte flips plus K toggles; decode equals Materialize(full, evs).
+// Container-class blobs ([u32][PE32], no _FVH): the whole blob is the carve and L2's inner-structure
+// checks are skipped; with 0 form packages only L1 runs.
+// Unsuppress splices are length-neutral, so section/file size changes are exercised by the re-encode
+// only.
 namespace BiosEditor;
 
 static class RomSaveMode
@@ -99,12 +73,9 @@ static class RomSaveMode
                             if (s.Decoded != null && (tsec == null || s.Decoded!.Length > tsec.Decoded!.Length)) { tsec = s; tfile = f; tvol = v; }
             if (tsec == null || tsec.Decoded == null || tfile == null || tvol == null)
             { Console.Error.WriteLine("no decoded LZMA section found"); return 3; }
-            // 970EX-class retarget (--sec NOT given): the largest decoded section may be a
-            // non-editable container - either a spurious inner FV with no Setup GUID inside
-            // (970EX PE-blob class) or no inner FV at all with 0 form packages (F4b's 32.7 MB
-            // image blob). Nothing to carve or splice either way -> retarget to the outer
-            // Setup file's largest decoded re-encodable section. Boards with a real inner
-            // Setup FV or a container-class blob (form packages > 0) are untouched.
+            // Without --sec, the largest section may have nothing to carve (spurious inner FV without
+            // Setup, or no inner FV and 0 form packages): retarget to the outer Setup file's largest
+            // re-encodable section.
             if (secOpt == null)
             {
                 var (ivR, _) = FfWalker.WalkInnerFv(tsec.Decoded);
@@ -128,12 +99,9 @@ static class RomSaveMode
                     }
                     else
                     {
-                        // No re-encodable section under an outer Setup-GUID file. F4b class
-                        // (Gigabyte DUO-X layout): the Setup/HII blob lives under a type-02
-                        // driver file with a different GUID, so the GUID search comes up
-                        // empty even though the board's HII is perfectly editable. Fall back
-                        // to AutoBind's own preference - the decoded re-encodable section
-                        // with the most HII form packages (tie: largest decoded).
+                        // No re-encodable section under a Setup-GUID file (Gigabyte DUO-X keeps HII
+                        // under another GUID): use AutoBind's preference, most HII form packages, tie
+                        // = largest decoded.
                         FfSection? bestH = null; FfFile? bestHF = null; FfVolume? tvolH = null; int bestHPk = 0;
                         foreach (var v in w0.Vols)
                             foreach (var f in v.Files)
@@ -161,19 +129,14 @@ static class RomSaveMode
                 Console.WriteLine($"      outer file 0x{ff.Off:X8} size 0x{ff.Size:X8} end 0x{ff.Off + (int)ff.Size:X8} type {ff.FileType:X2} hdr {ff.HdrSize}");
             foreach (var wv in tvol.Warnings.Take(4)) Console.WriteLine($"      vol warn: {wv}");
 
-            // -- baseline inner structure (decoded blob as inner FV: +0x10 on Z890-class
-            // blobs, +0x4 on Z97Ex4 - WalkInnerFv detects). Container-class fallback:
-            // blobs with no _FVH anywhere (E7A70IMS/XAPEX = [u32][PE32 image]) carve the
-            // ENTIRE blob when HII form packages exist; with none, L1-only coverage.
+            // Baseline inner structure. Blobs with no _FVH carve the ENTIRE blob when HII form
+            // packages exist; otherwise L1 only.
             var (ivol0, fvOff) = FfWalker.WalkInnerFv(decoded);
             bool haveFv = ivol0 != null && ivol0.Files.Count > 0;
             if (haveFv && !ivol0!.Files.Any(f => f.Guid.StartsWith("899407D7", StringComparison.OrdinalIgnoreCase)))
             {
-                // Spurious inner FV (970EX PE-blob class: a "_FVH" string inside PE code -
-                // 1 file, 0 sections, FvLen overruns the image). There is no Setup file to
-                // carve: with form packages the blob still takes a container-class ladder,
-                // otherwise the L1-only note below ends the run gracefully instead of the
-                // old "no Setup file in inner blob" error.
+                // Spurious inner FV ("_FVH" string inside PE code): no Setup file to carve. With form
+                // packages use the container-class ladder, otherwise L1 only.
                 int spuriousPkgs = HiiScan.ScanForms(decoded).Count;
                 Console.WriteLine($"   inner FV @+0x{fvOff:X} carries no Setup file (GUID 899407D7) - spurious; {spuriousPkgs} HII form pkg(s) in blob");
                 haveFv = false;
@@ -221,12 +184,8 @@ static class RomSaveMode
             var (vol1, file1, sec1) = Rewalk(rep1.Rom);
             Ck("L1 decode byte-identical", sec1.Decoded!.SequenceEqual(decoded), $"{sec1.Decoded!.Length:N0} B");
             Ck("L1 target Offs unchanged", sec1.Off == tsec.Off && file1.Off == tfile.Off, $"sec 0x{sec1.Off:X8} file 0x{file1.Off:X8}");
-            // Mode-aware expected section size: gap/exact mode keeps the ORIGINAL Size field
-            // (the real span = new payload + fill-gap + end marker = original size, so nothing
-            // outside the file can move); only the GROWN+shift path rewrites the field to track
-            // the new payload length. (The old single formula assumed GROWN arithmetic and
-            // false-FAILed every gap-mode L1 - first exercised by the AB350/B550/E7A38/Z490
-            // 14-board verification run, 2026-12-19.)
+            // Gap/exact mode keeps the ORIGINAL Size field; only the GROWN+shift path tracks the new
+            // payload length.
             long expSecSize = rep1.SizeFieldsKept
                 ? (long)tsec.Size
                 : (long)tsec.Size - rep1.OrigPayloadLen + rep1.FramedLen;
@@ -241,9 +200,8 @@ static class RomSaveMode
             }
             else if (fi1 >= 0 && fi1 == vol1.Files.Count - 1)
             {
-                // Target is the LAST file of its FV (Z97Ex4: ~758 KB of free space follows the
-                // stream) - there is no next file to shift; the growth must instead be absorbed
-                // by the trailing free space, which the tail-fill check below verifies.
+                // Target is the LAST file of its FV: growth is absorbed by trailing free space, which
+                // the tail-fill check below verifies.
                 int expTail = FfConst.Align8((int)(tfile.Off + expFileSize));
                 Ck("L1 next file shifted", expTail <= (int)vol1.Vend && vol1.Files.Count == tvol.Files.Count,
                     $"last-file FV: tail 0x{expTail:X8} <= Vend 0x{vol1.Vend:X8}, files {vol1.Files.Count} vs factory {tvol.Files.Count}");
@@ -273,9 +231,8 @@ static class RomSaveMode
                 }
                 if (facMixed)
                 {
-                    // Mixed factory gap (data islands, e.g. ASRock X99's _FIT_ @0xDF0000 inside
-                    // a 6.4 MB FF gap): L1 is a verbatim clone, so the correct rule is IDENTITY
-                    // over the factory gap range - a uniformity demand false-FAILs the islands.
+                    // Mixed factory gap (data islands): L1 is a verbatim clone, so require identity
+                    // rather than uniform fill.
                     bool same = tailStart1 == tailStart0
                         && rep1.Rom.AsSpan(tailStart1, vol1.Vend - tailStart1)
                               .SequenceEqual(rom.AsSpan(tailStart0, tvol.Vend - tailStart0));
@@ -394,9 +351,8 @@ static class RomSaveMode
                         }
                     Ck("L2 inner section sizes patched", secsOk, badS);
                 }
-                // L2 splices are length-neutral, so the delta-based FvLen patch is a no-op:
-                // the field must equal the FACTORY value (convention-independent: Z890's
-                // factory FvLen is blobLen-0x10, Z97Ex4's is blobLen-0x28).
+                // L2 splices are length-neutral, so FvLen must equal the factory value (its convention
+                // varies by board).
                 Ck("L2 inner FvLen patched", ivol2 != null && ivol2.FvLen == ivol0!.FvLen,
                     $"0x{(ivol2 != null ? ivol2.FvLen : 0):X8} vs factory 0x{ivol0!.FvLen:X8}");
             }
@@ -426,10 +382,8 @@ static class RomSaveMode
                 int emptyShells = model2b.Supps.Count(s => s.Start >= 0 && s.Start == s.End);
                 Console.WriteLine($"      splittable: {spl2n} -> {spl2b} (K={K2.Count}); Start==End shells: {emptyShells}");
                 if (spl2n == 0)
-                    // No splittable suppression records -> the splice pass is simply untestable
-                    // on this board (e.g. E7E20IMSI.1AB0: its Setup IFR is not in the AMI form-ex
-                    // container format ScanForms recognizes - 2 full container matches in 2.98 MB
-                    // of carve vs hundreds on E7A38). Coverage note, not a reconstruction failure.
+                    // No splittable suppressions: the splice pass is untestable on this board. A
+                    // coverage note, not a failure.
                     Console.WriteLine("      warn: no splittable suppression records - splice ladder NOT exercised on this board (IFR container/dialect unrecognized)");
                 else
                     Ck("L2 splittable dropped", spl2b < spl2n, $"{spl2n} -> {spl2b}");
@@ -439,9 +393,7 @@ static class RomSaveMode
             Console.WriteLine();
             Console.WriteLine("== L3: same-size byte edits + splices ==");
             byte[] work3 = (byte[])carve.Clone();
-            // Fixed flip offsets; post-census decodes can yield carves < 1 MiB (e.g. AB350
-            // 397,850 B), so skip out-of-range offsets instead of crashing. Boards with a
-            // >= 1 MiB+1 carve keep the exact same three flips (byte-identical artifacts).
+            // Fixed flip offsets; skip any outside a small carve.
             foreach (int o in new[] { 0x100, 0x2000, 0x100000 }) if (o < work3.Length) work3[o] ^= 0x5A;
             var frms3 = HiiScan.ScanForms(work3);
             var model3 = BrowserModel.Build(work3, frms3, id => $"(str 0x{id:X4})");

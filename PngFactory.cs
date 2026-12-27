@@ -1,34 +1,11 @@
-// PngFactory.cs - factory-grammar ("chunk-minimal") PNG placement mode.
-//
-// Re-emits the user's PNG as the minimal chunk sequence factory skin records use -
-// IHDR [+ sRGB / PLTE / tRNS] + IDAT (each <= 8192) + IEND - at EXACTLY the slot's
-// budget bytes, with no ancillary chunks (gAMA/pHYs/bfP0/tEXt/...) for firmware
-// decoders to choke on. The X670E black-skin fix: the stock record #0 is exactly
-// this grammar; swapped records carrying gAMA/pHYs/bfP0 (or non-factory chunking)
-// booted but rendered black.
-//
-// The byte shortfall between the user's zlib stream and the budget is absorbed
-// INSIDE the zlib stream ("deflate bit surgery") as ZERO-OUTPUT filler: the deflate
-// stream is walked block-by-block with full output reconstruction (must equal the
-// pristine inflate exactly), the last block's BFINAL is cleared, and a filler tail -
-// m dynamic EOB-only blocks + B fixed-EOB blocks + one empty stored block, shapes the
-// solver picks to land the end bit exactly on the budget boundary - is written AT the
-// exact end bit (may straddle byte boundaries). The filler emits NO inflate output,
-// so the stream inflates to exactly the user's scan: strict firmware rowloop decoders
-// consume deflate output in fixed scanline units, and a tail that changes the output
-// length reads short -> black (the X670E green-bg root cause). The user's deflate
-// bytes are kept verbatim, so the surgery is stream-neutral (re-deflate variants
-// overflow the budget; see _scratch/x670e/scripts/factory_walk.py - the validated
-// prototype, and _scratch/x670e/diag2/pngfiller_fuzz.py - the filler design fuzz).
-//
-// TryMake returns null on ANY infeasibility (malformed PNG, no exact IDAT split,
-// deflate region overruns the budget, no filler solution - only tiny slacks are
-// unsolvable, walk/verify mismatch) - the caller then falls back to the legacy
-// bfP0/trailing placement, so this mode can only improve grammar, never break a fit
-// that bfP0 already handled. padBytes is IGNORED: the filler is deterministic (no
-// caller-dependent bytes), so pad-tuning loops (SectionSwap bisect/seed-sweep/climb)
-// keep working - they vary a now-inert prefix; the memo keeps the one-time walk off
-// the per-call path.
+// Re-emits a PNG with only the chunks factory records use: IHDR [+ sRGB / PLTE / tRNS] + IDAT (each <=
+// 8192) + IEND, at EXACTLY the slot's budget. Firmware decoders can render black on other chunks.
+// The byte shortfall is absorbed INSIDE the deflate stream as zero-output filler: the last block's
+// BFINAL is cleared, then m dynamic EOB-only blocks + B fixed EOB blocks + one empty stored block are
+// written at the exact end bit. Output length must not change, because strict decoders read fixed
+// scanline units. The user's deflate bytes are kept verbatim.
+// TryMake returns null when anything does not work out; the caller then uses bfP0/trailing placement.
+// padBytes is ignored, since the filler is deterministic.
 
 namespace BiosEditor;
 
@@ -39,15 +16,9 @@ static class PngFactory
     // Diagnostics: why the last TryMake returned null (only meaningful right after a null).
     public static string? LastFail;
 
-    // ================= memo =================
-    // One entry, keyed by img REFERENCE + budget. Every one-time part (chunk parse,
-    // zlib inflate, deflate walk + reconstruction verify, filler geometry, adler
-    // state after the scan) is cached; the per-call work is then just the bit surgery
-    // + chunk emit (~ms). Tuning loops
-    // (SectionSwap bisect/seed-sweep/climb: up to ~840 Build calls per swap) reuse a
-    // single walk. Reference equality is the sound key: callers (StoreSwap/SectionSwap/
-    // ContSwap/GallerySwap/FreeformApply) pass one img instance through their whole
-    // tuning loop and never mutate it.
+    // ---- memo ----
+    // One entry, keyed by img REFERENCE + budget, so tuning loops (hundreds of calls per swap) reuse
+    // one walk. Callers must pass the same img instance and never mutate it.
 
     sealed class Plan
     {
@@ -89,9 +60,7 @@ static class PngFactory
             _memo = plan; _memoImg = img; _memoBudget = budget;
         }
 
-        // padBytes is intentionally ignored: the zero-output filler is deterministic
-        // (no caller-dependent bytes), so tuning loops that vary the pad get identical
-        // output from an identical plan.
+        // padBytes is intentionally ignored: the filler is deterministic.
 
         // ---- one-time shape verification (the surgery is pad-independent; verify once
         // that the surgery'd stream inflates to exactly the user's scan, zero-output).
@@ -120,9 +89,8 @@ static class PngFactory
             || img[4] != 0x0D || img[5] != 0x0A || img[6] != 0x1A || img[7] != 0x0A)
         { LastFail = "no PNG signature"; return null; }
 
-        // ---- chunk walk: CRC-verified; keep IHDR (first, len 13) + first sRGB/PLTE/tRNS;
-        // concatenate all IDAT data; stop at IEND (trailing garbage after IEND is ignored,
-        // matching the lenient decoders; it is simply dropped from the re-emitted record).
+        // ---- chunk walk: CRC-verified; keep IHDR and the first sRGB/PLTE/tRNS, concatenate IDAT,
+        // stop at IEND (anything after it is dropped) ----
         byte[]? ihdr = null, srgb = null, plte = null, trns = null;
         using var idat = new MemoryStream();
         int p = 8;
@@ -186,10 +154,9 @@ static class PngFactory
         try { scan = Inflate(D, 0, D.Length); }
         catch (Exception ex) { LastFail = "inflate: " + ex.Message; return null; }
 
-        // ---- exact-hit solver: K = fixed overhead, E = budget - K must split as z_t + 12*n
-        // with n = ceil(z_t / 8192) (canonical factory chunking: full 8192s + one remainder).
-        // The valid n window [E/8204, (E+8192)/8204) has length < 1 -> at most one solution;
-        // when it contains no integer (rare, ~0.15%) there is no exact hit -> bfP0 fallback.
+        // ---- exact-hit solver ----
+        // K = fixed overhead; E = budget - K must equal z_t + 12*n with n = ceil(z_t / 8192). There is
+        // at most one solution; with none (rare), use the bfP0 fallback.
         int K = 8 + 25 + 12 + (srgb?.Length ?? 0) + (plte?.Length ?? 0) + (trns?.Length ?? 0);
         long E = (long)budget - K;
         if (E < 13) { LastFail = "budget leaves no room for IDAT+IEND"; return null; }
@@ -209,10 +176,10 @@ static class PngFactory
         // Walk wrote exactly outBuf.Length or threw; verify content.
         for (int i = 0; i < scan.Length; i++) if (outBuf[i] != scan[i]) { LastFail = $"walk: reconstruction differs at {i}"; return null; }
 
-        // ---- surgery geometry: zero-output filler. The target end bit is the last bit
-        // of the deflate region ((z_t - 6) block bytes; the z_t stream also carries the
-        // 2-byte zlib header and the 4-byte adler). The slack (bits) between the walked
-        // end and the target is what the filler must absorb without emitting output.
+        // ---- surgery geometry ----
+        // The target end bit is the last of the (z_t - 6) block bytes (z_t includes the 2-byte zlib
+        // header and 4-byte adler). The filler absorbs the slack bits between the walked end and the
+        // target.
         long targetEnd = ((long)z_t - 6) * 8;
         if (eBit > targetEnd) { LastFail = $"stream ends at bit {eBit}, past the budget end bit {targetEnd}"; return null; }
         int slack = (int)(targetEnd - eBit);
@@ -233,12 +200,9 @@ static class PngFactory
         return plan;
     }
 
-    // Filler solver: m dynamic EOB-only blocks (94 bits each, first), B fixed-EOB blocks
-    // (10 bits each), one empty stored block (35 + p1 bits when it starts unaligned; the
-    // last stored block carries BFINAL=1). Returns (m, B, S), or (-1, 0, 0) when no
-    // solution fits - only tiny slacks are unsolvable: slack < 35 bits for any residue,
-    // or slack < 94 bits with residue (slack - 5) % 10 in {8, 9} (the m=1 dynamic rescue
-    // needs 94 bits of room). Mirrors pngfiller_fuzz.py solve() exactly.
+    // Filler solver: m dynamic EOB-only blocks (94 bits each, first), B fixed-EOB blocks (10 bits
+    // each), one empty stored block (35 + p1 bits if unaligned; carries BFINAL=1). Returns (m, B, S),
+    // or (-1, 0, 0) when none fits: slack < 35 bits, or slack < 94 with (slack - 5) % 10 in {8, 9}.
     static (int M, int B, int S) SolveFiller(int eBit, int slack)
     {
         if (slack == 0) return (0, 0, 0);
@@ -264,12 +228,9 @@ static class PngFactory
 
     // ================= surgery + emit (per call, ~ms) =================
 
-    // Applies the zero-output filler; returns the surgery'd DEFLATE region (z_t - 2
-    // bytes: blocks + adler32 BE; the caller prepends the zlib header). Every filler
-    // bit is written set-or-clear (Db junk bits past the last user block never leak)
-    // and the filler emits NO inflate output, so the adler is simply the plan's
-    // scan-state value. Slack == 0: no filler - restore the BFINAL bit BuildPlan
-    // cleared, and the region is Db + adler.
+    // Apply the filler; returns the deflate region (blocks + adler32 BE; the caller prepends the zlib
+    // header). Every filler bit is written set-or-clear so junk bits in Db never leak. Slack == 0:
+    // just restore the BFINAL bit BuildPlan cleared.
     static byte[] Surgery(Plan plan)
     {
         int zt = plan.ZT;
@@ -325,13 +286,10 @@ static class PngFactory
         return pos;
     }
 
-    // The EOB-only dynamic block "D0a" (94 bits, zlib-validated; pngfiller_fuzz.py
-    // build_dyn_block): BFINAL + BTYPE=10; HLIT field 1 (hlit=258: litl[256]=
-    // litl[257]=1 -> COMPLETE 1-bit tree, EOB="0"; zlib rejects incomplete lit
-    // trees); HDIST field 0 (hdist=1: distl[0]=0 -> NO distance codes, never
-    // decoded; zlib rejects a single Kraft-0.25 dist code); HCLEN field 14
-    // (hclen=18: clt {1:1, 0:2, 18:2} -> codes 1="0", 0="10", 18="11"); lens =
-    // 256 zeros via sym18(+127) + sym18(+107), then litl 1,1 and distl 0.
+    // EOB-only dynamic block (94 bits): BFINAL + BTYPE=10; HLIT 1 (litl[256]=litl[257]=1, a COMPLETE
+    // 1-bit tree, EOB="0"; zlib rejects incomplete ones); HDIST 0 (distl[0]=0, no distance codes);
+    // HCLEN 14 (clt {1:1, 0:2, 18:2} -> codes 1="0", 0="10", 18="11"); lens = 256 zeros via
+    // sym18(+127) + sym18(+107), then litl 1,1 and distl 0.
     static int WriteDynEob(byte[] buf, int pos, int bfinal)
     {
         pos = WriteBits(buf, pos, bfinal, 1);
@@ -446,9 +404,8 @@ static class PngFactory
         throw new InvalidDataException("invalid literal/length code (>15 bits)");
     }
 
-    // Walks every block, reconstructs the output into outBuf (sized scan.Length), and
-    // returns the end bit; lastStart = start bit of the final (BFINAL) block. Throws on
-    // any malformed structure. The caller compares the reconstruction with the scan.
+    // Walk every block, rebuild the output into outBuf and return the end bit; lastStart = start bit
+    // of the final block. Throws on malformed data. The caller compares the output with the scan.
     static int Walk(byte[] D, byte[] outBuf, out int lastStart)
     {
         var br = new BitReader { B = D };

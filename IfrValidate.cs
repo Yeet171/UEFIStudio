@@ -1,14 +1,9 @@
-// Hidden validation mode for the HII scanner. Compares HiiScan results against the
-// ground truth captured from ifrextractor.exe 1.6.1 (verbose + list modes) on the
-// same blob:
-//   Tier 1: gt_list.txt — package counts, offsets, lengths, languages, used/min/max
-//           string ids, Total strings (both map.Count and map.Count-1 hypotheses).
-//   Tier 2: *.uefi.ifr.txt — per-op (offset, tab-depth, opcode-name) lines. Depth
-//           simulation: End (0x29) decrements depth BEFORE print when depth>=1;
-//           ScopeStart increments AFTER print. Op stream is string-package
-//           independent, so all txt files of one form must agree and match sim.
-//   Tier 3: every collected form id must resolve in >= 1 en-US string package.
-// Usage: UEFIStudio --ifr <blob.bin> <gt_list.txt> <gtDir>
+// Hidden validation of HiiScan against ifrextractor 1.6.1 output.
+//   UEFIStudio --ifr <blob.bin> <gt_list.txt> <gtDir>
+//   Tier 1: package offsets, lengths, languages and string-id totals (gt_list.txt).
+//   Tier 2: per-op offset, depth and opcode name (*.uefi.ifr.txt). End lowers the depth before
+//   printing, ScopeStart raises it after.
+//   Tier 3: every form string id resolves in at least one en-US package.
 namespace BiosEditor;
 
 using System.Text.RegularExpressions;
@@ -136,9 +131,7 @@ static class IfrValidate
             }
             else if (frms.Count == gtForms.Count && n > 0) Console.WriteLine("PASS tier-1 forms");
 
-            // Informational: any ops left with F == null (TryParseFields failed) but with data.
-            // Rust parses each arm independently; a null here means our field layout is still
-            // too strict/loose for that opcode even if ids happen to match.
+            // Informational: ops that have data but failed TryParseFields.
             int nullAll = 0;
             for (int k = 0; k < n; k++)
                 foreach (var op in frms[k].Ops)

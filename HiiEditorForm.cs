@@ -1,16 +1,6 @@
-// HII/IFR editor window: the human-readable + editable UEFI setup view, modeled on
-// boringboredom/UEFI-Editor (tree navigation, suppression/flag/value editing, change
-// log + edited-file export) but driven by the byte-validated binary parser instead of
-// regexing ifrextractor verbose text. Advantages over the reference tool:
-//   - prompts/help/options resolved from the real HII string packages (no TXT needed),
-//   - every op field visible + editable at its exact blob offset (UEFI-Editor edits
-//     only suppress-if End-op moves, AMITSE form ids, and setupdata access bytes),
-//   - edits tracked as a changelog and exported as a patched blob (.bin) ready for
-//     UEFITool re-insertion (same workflow as UEFI-Editor's download).
-// Tree is lazy-built (33 MB blobs have 100k+ ops); editing is copy-on-write over the
-// original bytes with undo. LZMA sections cannot be re-compressed here (decoder only),
-// so export is blob+changelog; same-size byte patches would also apply in-place to
-// uncompressed ROM sections.
+// HII/IFR editor window, modeled on boringboredom/UEFI-Editor but driven by the binary parser: every
+// op field is visible and editable at its blob offset, with a changelog and undo. Exports a patched
+// blob, or a whole ROM when the blob is bound to a re-encodable section. The tree is built lazily.
 using System.Globalization;
 using System.Text;
 
@@ -73,10 +63,7 @@ static class HexU
 
 sealed partial class HiiEditorForm : Form
 {
-    // ---- document ----
-    // Mutable, NOT readonly: LoadNew swaps the whole document in place when another
-    // ROM/blob is opened while this window is alive (single-window app — one editor
-    // window, many documents over its lifetime).
+    // ---- document (mutable: LoadNew swaps it in place) ----
     byte[] _orig;
     byte[] _work;
     string _srcDesc;
@@ -90,30 +77,14 @@ sealed partial class HiiEditorForm : Form
     readonly List<EditRec> _edits = new();
     string _baseStatus = "";
 
-    // Image/color edits (Customize hub, Ctrl+I): BlobPatches in ORIGINAL-blob
-    // coordinates, registered by the hub (ImageSwapForm swaps + ColorRecolorPanel
-    // recolors) and handed to RomWriter.Rebuild on ROM save. The hub merges both
-    // modules' patches into this shared list on every apply/clear.
-    readonly List<RomWriter.BlobPatch> _imgPatches = new();
-    // Gigabyte raw/freeform image swaps route to SPLICES and logo-type targets to
-    // content replacement - NOT BlobPatches. Pulled from the hub at save time and merged
-    // with the browser splices (SaveRom).
-    List<SpliceEvent> _imgSplices = new();
-    Dictionary<int, (byte[] Orig, byte[] New)> _imgLogoWork = new();
-    // ROM-wide mode (target section has NO image slots): off-target image work,
-    // keyed by owning-section offset - the section's PRISTINE decoded blob plus
-    // section-local BlobPatches. SaveRom rebuilds each entry with Rebuild(rep,
-    // sec, Orig, 0, empty, Patches) alongside the logo loop.
-    Dictionary<int, (byte[] Orig, List<RomWriter.BlobPatch> Patches)> _imgSecWork = new();
+    // Image and recolor edits, kept up to date by the Customize hub's queue; read on ROM save.
+    readonly ImageWork _img = new();
     CustomizeForm? _imgForm;
 
-    // Microcode swap (Microcode… dialog, Ctrl+M): the plan's RAW ops are pre-baked into
-    // _ucodeBase (offset-neutral in-place splices over the PRISTINE _rom), and the
-    // compressed-section ops (_ucodeSecOps) replay at Save ROM time over the final image
-    // (after the main Rebuild + off-target loops), with a delta correction for in-session
-    // edits inside the bound section. Re-applying replaces the whole bucket wholesale
-    // (Plan always runs vs the pristine _rom, so it is idempotent). _ucodeLines keeps the
-    // plan report for the changelog (Ctrl+L).
+    // Microcode swap (Ctrl+M): raw ops are already applied in _ucodeBase; compressed-section ops
+    // (_ucodeSecOps) replay over the final image at save, corrected for in-session edits. Plans always
+    // run against the pristine _rom, so re-applying replaces the whole bucket. _ucodeLines is the
+    // changelog report.
     byte[]? _ucodeBase;
     List<UcodeSwap.SecOp> _ucodeSecOps = new();
     int _ucodeSwaps;
@@ -121,10 +92,17 @@ sealed partial class HiiEditorForm : Form
     List<string> _ucodeLines = new();
     UcodeSwapForm? _ucodeForm;
 
-    // ---- ROM save context: set when this blob is a slice of a decoded ROM section.
-    // _work (after splices/edits) is placed at _decOff inside the decoded section, and
-    // RomWriter.Rebuild writes the whole ROM back out. Null/_secOff<0 => no ROM save.
-    // Mutable for the same reason as the document fields above (LoadNew re-binds).
+    // AGESA swap (Zen-era AMD boards): the plan's result ROM becomes the Save-ROM base.
+    // _agesaLo/_agesaLen record the replaced region so SaveRom can check that no rebuilt section lies
+    // inside it.
+    byte[]? _agesaBase;
+    int _agesaLo, _agesaLen;
+    string _agesaSrcName = "";
+    List<string> _agesaLines = new();
+    AgesaSwapForm? _agesaForm;
+
+    // ---- ROM save context: _work sits at _decOff inside the decoded section at _secOff. Null or
+    // _secOff < 0 = no ROM save ----
     byte[]? _rom;
     int _secOff;
     int _decOff;
@@ -157,9 +135,8 @@ sealed partial class HiiEditorForm : Form
     sealed class AllOpsTag { public FormPackageRec R = null!; public bool Built; }
     sealed class StrEntryTag { public StringPackageRec Pkg = null!; public ushort Id; public string Text = ""; }
 
-    // ---- TEMP DIAG (setup-tree expansion mystery: pkgNode.Expand() no-ops in the app but
-    // works in a bare TreeView) - file log at C:\ai\uefitool\diag\tree_diag.log.
-    // REMOVE once the expansion path is proven. ----
+    // ---- TEMP DIAG: tree log for pkgNode.Expand() doing nothing in the app. Remove once that is
+    // solved ----
     static readonly object _diagLock = new();
     static int _diagSeq;
     readonly int _diagInst;
@@ -190,15 +167,10 @@ sealed partial class HiiEditorForm : Form
         if (startBrowser) BrowserStart();
     }
 
-    // ================= single-window document switch =================
-    // Opening another ROM/blob must load INTO the live editor window (one window per
-    // app, like every mainstream editor) instead of spawning a second HiiEditorForm.
-    // MainForm/TryOpen route through ConfirmSwitch (pre-scan gate) + LoadNew (swap).
+    // ---- single-window document switch: ConfirmSwitch, then LoadNew ----
 
-    /// <summary>ROM-scoped toolbar buttons exist only while this document is bound to a
-    /// ROM section (SaveRom/Customize need _rom+_secOff). After LoadNew re-binds, the
-    /// availability can flip either way — add or remove the buttons live. Called from
-    /// BuildUi (initial) and LoadNew (swap); insertion point = right after Save-blob.</summary>
+    /// <summary>Add or remove the ROM-only toolbar buttons (after Save-blob) for the current document.
+    /// Called by BuildUi and LoadNew.</summary>
     void SyncRomButtons()
     {
         if (_bar == null || _saveBlobBtn == null) return;
@@ -210,6 +182,16 @@ sealed partial class HiiEditorForm : Form
             _ucodeBtn = MkBtn("Microcode… (Ctrl+M)", (s, e) => OpenUcodeSwap(), "Swap CPU microcode in from another UEFI ROM (Ctrl+M)", UiIcons.Microcode);
         }
         if (_saveRomBtn == null) return;
+        // Label the swap button for the dialog it will open (AGESA or microcode). The directory scan
+        // is cheap enough for the UI thread.
+        if (_ucodeBtn != null && _rom != null)
+        {
+            bool amd = AgesaSwap.ParseLowDirs(_rom).Count > 0;
+            _ucodeBtn.Text = amd ? "AGESA… (Ctrl+M)" : "Microcode… (Ctrl+M)";
+            _ucodeBtn.ToolTipText = amd
+                ? "Swap the AMD AGESA low region in from another UEFI ROM (Ctrl+M)"
+                : "Swap CPU microcode in from another UEFI ROM (Ctrl+M)";
+        }
         bool has = _bar.Items.IndexOf(_saveRomBtn) >= 0;
         if (can && !has)
         {
@@ -226,22 +208,17 @@ sealed partial class HiiEditorForm : Form
         }
     }
 
-    /// <summary>In-session work LoadNew would discard: field edits, browser suppression
-    /// toggles (DeriveSplices counts only toggled-OFF supps — a pristine model yields 0),
-    /// companion-doc edits (setupdata/AMITSE), image patches/splices/logo+section work.
-    /// Mirrors SaveLog's tally plus the Gigabyte splice/logo buckets.</summary>
+    /// <summary>Count the in-session work LoadNew would discard: field edits, suppression toggles,
+    /// companion edits, and image/logo/section work.</summary>
     int SessionWorkCount()
     {
         int evs = _bmodel != null ? Splicer.DeriveSplices(_bmodel).Count : 0;
         int sd = _setupDoc?.Edits.Count ?? 0, am = _amitseDoc?.Edits.Count ?? 0;
-        int secImg = 0; foreach (var kv in _imgSecWork) secImg += kv.Value.Patches.Count;
-        return _edits.Count + evs + sd + am + _imgPatches.Count + _imgSplices.Count + _imgLogoWork.Count + secImg + _ucodeSwaps;
+        return _edits.Count + evs + sd + am + _img.Count + _ucodeSwaps + (_agesaBase != null ? 1 : 0);
     }
 
-    /// <summary>Caller gate BEFORE replacing the document (Open ROM / section / blob):
-    /// confirm discarding session work, since the old document's edits have nowhere to
-    /// go once the window re-binds. Returns false => caller must abort the open and keep
-    /// the current document (and, for the ROM flow, the untouched tree).</summary>
+    /// <summary>Ask before discarding session work. False = the caller must abort and keep the current
+    /// document.</summary>
     public bool ConfirmSwitch(string what)
     {
         int n = SessionWorkCount();
@@ -253,13 +230,8 @@ sealed partial class HiiEditorForm : Form
         return r == DialogResult.Yes;
     }
 
-    /// <summary>Switch-mode no-bind notice: the newly opened file could not build an HII
-    /// tree (legacy-only dump, metadata-only Setup modules, …), so this window KEEPS its
-    /// current document. Without a notice the unchanged pane reads as "the tree did not
-    /// update" — say what failed to bind and what is still on screen. Called from
-    /// AutoBind.TryOpen when a live editor is being reused (the fresh-launch path shows
-    /// the FFS-tree window with the verdict instead; the browser-failure exception path
-    /// has its own MessageBox and does not double-notify).</summary>
+    /// <summary>Tell the user that the new file has no HII tree and the current document stays. Called
+    /// by AutoBind.TryOpen when reusing a window.</summary>
     public void NotifyNoBind(string newFileName, string reason)
     {
         string cur = _romName ?? _srcDesc;
@@ -269,23 +241,20 @@ sealed partial class HiiEditorForm : Form
             "UEFI Studio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
-    /// <summary>Replace the document IN PLACE — same window, same position/size, same
-    /// HWND. Mirrors the constructor's build sequence for a fresh window, minus UI
-    /// construction. Precondition: the caller ran ConfirmSwitch (or knows there is no
-    /// work to lose). startBrowser=true re-opens the Form Browser like a fresh auto-open;
-    /// false keeps the user's current browser state (rebuilds it if it was open, since
-    /// the model references the old blob).</summary>
+    /// <summary>Replace the document in this window; the caller must have run ConfirmSwitch.
+    /// startBrowser=true opens the Form Browser; false keeps its current state, rebuilding it if
+    /// open.</summary>
     public void LoadNew(byte[] blob, string srcDesc, List<StringPackageRec> strs, List<FormPackageRec> frms,
         byte[]? setupData = null, string setupDataDesc = "", byte[]? amitse = null, string amitseDesc = "",
         bool startBrowser = false, byte[]? rom = null, int secOff = -1, int decOff = 0, string? romName = null)
     {
-        // The Customize hub holds offsets/decodings into the OLD document — close it
-        // before the swap (its FormClosed hook nulls _imgForm; Close is synchronous).
-        // Same for the Microcode dialog (its plan references the OLD ROM bytes).
-        if (_imgForm != null) { _imgForm.Close(); _imgForm = null; }
+        // The Customize and Microcode dialogs reference the OLD document, so close them first.
+        if (_imgForm != null) { _imgForm.Dispose(); _imgForm = null; }
         if (_ucodeForm != null) { _ucodeForm.Close(); _ucodeForm = null; }
+        if (_agesaForm != null) { _agesaForm.Close(); _agesaForm = null; }
         _imgBlob = null;
         _ucodeBase = null; _ucodeSecOps.Clear(); _ucodeSwaps = 0; _ucodeSrcName = ""; _ucodeLines.Clear();
+        _agesaBase = null; _agesaSrcName = ""; _agesaLines.Clear(); _agesaLo = 0; _agesaLen = 0;
 
         _orig = blob; _work = blob; _srcDesc = srcDesc; _romName = romName;
         _strPkgs = strs; _frmPkgs = frms;
@@ -296,7 +265,7 @@ sealed partial class HiiEditorForm : Form
         _resolver.Clear(); BuildResolver();
         _swIdx = null; // new form packages -> rebuild the suppression index on first use
         _edits.Clear();
-        _imgPatches.Clear(); _imgSplices.Clear(); _imgLogoWork.Clear(); _imgSecWork.Clear();
+        _img.Clear();
         _selNode = null; _curOp = null;
         _fields.Rows.Clear(); _raw.Clear();
 
@@ -330,9 +299,8 @@ sealed partial class HiiEditorForm : Form
 
     // ================= suppression readability (SuppWhy) =================
 
-    // Lazy index over the current form packages (Qid -> question records, varstore names).
-    // String ids are resolved live through Resolve, so renames show up without invalidation;
-    // the index itself is rebuilt on document swap and browser rescan (new FormPackageRecs).
+    // Lazy index over the current form packages. String ids resolve live; rebuilt on document swap and
+    // browser rescan.
     SuppWhyIndex SwIdx => _swIdx ??= SuppWhyIndex.Build(_frmPkgs);
 
     // Locate an op inside its form package (for ShowOpDetail on suppress-if ops).
@@ -357,10 +325,7 @@ sealed partial class HiiEditorForm : Form
 
     // ================= UI construction =================
 
-    // Window title: app name first — when a ROM is loaded this editor IS the window the
-    // user works in (the FFS tree stays hidden), so it must carry the UEFI Studio identity.
-    // "HII/IFR editor" is a stable token the diag harness (shotwin/visionq/capture) matches
-    // on; the tree window carries "FFS tree" so bare "UEFI Studio" queries stay unambiguous.
+    // "HII/IFR editor" is a stable token the diag harness matches on; the tree window uses "FFS tree".
     void SetTitle() => Text = _romName != null
         ? $"UEFI Studio — {_romName} — HII/IFR editor"
         : $"UEFI Studio — HII/IFR editor — {_srcDesc}";
@@ -378,14 +343,10 @@ sealed partial class HiiEditorForm : Form
         _fieldsHdr.Accent = Ui.Accent2;
         _rawHdr.Accent = Ui.NodeBlue;
 
-        // Primary toolbar: file-level actions + the browser toggle, grouped by
-        // separator. The secondary browser tools (search, suppression toggles,
-        // doc saves) live inside the Form Browser panel's own bar, so this row
-        // stays short and scannable.
+        // Primary toolbar: file actions and the browser toggle.
         var bar = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top };
-        // Owner is assigned by Show(owner) — after this constructor — so the guard
-        // runs at click time. When a ROM load auto-opened this editor and hid the
-        // tree window, this is the only way back to ROM loading.
+        // Owner is only set by Show(owner), so check it at click time. This is the way back to ROM
+        // loading when the tree window is hidden.
         bar.Items.Add(MkBtn("Open ROM… (Ctrl+O)", (s, e) =>
         {
             if (Owner is MainForm mf) mf.OpenRomFromEditor();
@@ -407,7 +368,7 @@ sealed partial class HiiEditorForm : Form
 
         void KeyHandler(object? s, KeyEventArgs e)
         {
-            if (e.Control && e.KeyCode == Keys.O && Owner is MainForm mf) { mf.OpenRomFromEditor(); e.Handled = true; }
+            if (e.Control && e.KeyCode == Keys.O) { if (Owner is MainForm mf) mf.OpenRomFromEditor(); else _statusLabel.Text = "Open ROM needs the FFS-tree window"; e.Handled = true; }
             else if (e.Control && e.KeyCode == Keys.S) { SaveBlob(); e.Handled = true; }
             else if (e.Control && e.KeyCode == Keys.L) { SaveLog(); e.Handled = true; }
             else if (e.Control && e.KeyCode == Keys.B) { ToggleBrowser(); e.Handled = true; }
@@ -423,9 +384,7 @@ sealed partial class HiiEditorForm : Form
         // through the 1px seams between docked children as bright lines.
         split.Panel1.BackColor = Ui.Panel;
         split.Panel2.BackColor = Ui.Panel;
-        // Min sizes and SplitterDistance must wait until layout has sized the
-        // container: headless construction runs before any message pump, and even
-        // the Panel2MinSize setter recomputes SplitterDistance against current Width.
+        // Min sizes and SplitterDistance must wait until layout has sized the container.
         Load += (_, _) =>
         {
             split.Panel1MinSize = 260;
@@ -449,6 +408,7 @@ sealed partial class HiiEditorForm : Form
         _fields.Dock = DockStyle.Fill;
         Ui.DarkGrid(_fields);
         _fields.ReadOnly = true;
+        _fields.AllowUserToAddRows = false;    // no stray editable "*" row at the bottom of a read-only grid
         _fields.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         _fields.MultiSelect = false;
         _fields.Columns.Add(Ui.GridCol("Field", 190));
@@ -459,11 +419,8 @@ sealed partial class HiiEditorForm : Form
         _fields.CellDoubleClick += Fields_DoubleClick;
         split.Panel2.Controls.Add(_rawHdr);
         _rawHdr.Dock = DockStyle.Bottom;
-        // The OS draws the FixedSingle TextBox border light gray (100,100,100) even
-        // in dark mode — a bright seam under the RAW BYTES heading. A borderless
-        // box inside a 1px-Padding panel shows the panel's BackColor as a
-        // palette-colored frame instead (top edge omitted: _rawHdr's hairline is
-        // the separator there).
+        // FixedSingle draws a light border in dark mode, so use a borderless box in a 1px-padded
+        // panel.
         var _rawWrap = new Panel
         {
             Dock = DockStyle.Bottom,
@@ -1119,10 +1076,8 @@ sealed partial class HiiEditorForm : Form
         ApplyEdit(spec.Off, dlg.NewBytes, $"{spec.Field}: {oldHex} -> {newHex}");
     }
 
-    // The RefFormId field row opens the destination picker (id + title list, raw-id
-    // fallback). With no browser model loaded (or an empty one) it falls back to the
-    // plain u16 dialog — the row stays editable in editor-only mode. When the model IS
-    // loaded, the ref mirror (q.Fid + ReferencedIn) is kept in sync like EditRefTarget.
+    // Open the destination picker for RefFormId, or a plain u16 dialog when no browser model is
+    // loaded. Keeps q.Fid and ReferencedIn in sync.
     void RetargetRefField(EditSpec spec)
     {
         if (spec.Off < 0 || spec.Size != 2 || spec.Off + 2 > _work.Length) return;
@@ -1238,118 +1193,131 @@ sealed partial class HiiEditorForm : Form
                 note += $"; {evs.Count / 2} unsuppressed via 29 02 splice ({mat.Length - _work.Length:+#;-#;0} bytes)";
             }
         }
-        _imgForm?.ResyncImageSplices();
-        int secImg = 0; foreach (var kv in _imgSecWork) secImg += kv.Value.Patches.Count;
-        if (_imgPatches.Count > 0) note += $"; {_imgPatches.Count} image edit(s) NOT included (ROM save only)";
-        if (secImg > 0) note += $"; {secImg} off-target image edit(s) NOT included (ROM save only)";
+        if (_img.Count > 0) note += $"; {_img.Count} image edit(s) NOT included (ROM save only)";
         int csd = _setupDoc?.Edits.Count ?? 0, cam = _amitseDoc?.Edits.Count ?? 0;
         if (csd + cam > 0) note += $"; {csd} setupdata + {cam} AMITSE edit(s) NOT in this blob (separate sections — Ctrl+R writes them back into the ROM, or use Save setupdata…/Save AMITSE…)";
         File.WriteAllBytes(dlg.FileName, outBytes);
         _statusLabel.Text = $"Saved {outBytes.Length:N0} bytes → {dlg.FileName} ({note}; re-insert via UEFITool)";
     }
 
-    // Whole-ROM save: places _work (with browser splices derived from _bmodel) back at
-    // _decOff inside the decoded section, re-encodes LZMA, rebuilds the outer FV body,
-    // then writes the companion docs (SetupData/AMITSE) back into their own sections
-    // when those were re-encodable at bind time (menu retargets / fingerprint edits —
-    // the BlobDoc write-back mapping TryOpen attached). Unmappable companion sections
-    // (raw / inner-file candidates) stay blob-export-only, as noted in the status line.
+    // Whole-ROM save: put _work (with browser splices) back at _decOff, re-encode, rebuild the volume,
+    // then write the companion docs back to their sections where that is possible.
+    bool _romSaving;   // re-entrancy guard: a second Save (double Ctrl+R, queued click) must not nest
     void SaveRom()
     {
+        if (_romSaving) return;
         if (_rom == null || _secOff < 0)
         {
             _statusLabel.Text = "ROM save unavailable: this blob was not opened from a decoded ROM section";
             return;
         }
         var evs = _bmodel != null ? Splicer.DeriveSplices(_bmodel) : new List<SpliceEvent>();
-        // Merge image splices (Gigabyte raw/freeform swaps) into the browser splice set.
-        // Last-wins per Off, mirroring RouteSwapOut; image splices are added after the
-        // browser's so an image splice on the same Off wins.
-        // COORDINATES: Rebuild shifts EVERY event by +_decOff (browser splices are in
-        // _work coords). The hub scans the FULL decoded section, so image splice Offs
-        // are already full-blob coords - pre-shift them by -_decOff so Rebuild's shift
-        // lands them back on blob coords (decOff==0 whole-blob bind => no-op). Without
-        // this the event sits _decOff bytes past its region, Materialize's prev check
-        // fails, and the splice is SILENTLY SKIPPED (prev-mismatch warning only): the
-        // F4b save wrote input-identical bytes with the swap queued. BlobPatch offsets
-        // need no conversion - Rebuild applies them in original-blob coords unshifted.
-        _imgForm?.ResyncImageSplices();
-        foreach (var e in _imgSplices)
+        // Merge image splices after the browser's, so they win on the same Off. Rebuild shifts every
+        // event by +_decOff, but image splices are already in full-blob coordinates, so shift them by
+        // -_decOff first; otherwise they are silently skipped. BlobPatch offsets need no change.
+        foreach (var e in _img.Splices)
         {
             var ev = new SpliceEvent { Off = e.Off - _decOff, Prev = e.Prev, Next = e.Next, Desc = e.Desc };
             int dup = evs.FindIndex(x => x.Off == ev.Off);
             if (dup >= 0) evs[dup] = ev; else evs.Add(ev);
         }
         evs.Sort((a, b) => a.Off.CompareTo(b.Off));
-        _statusLabel.Text = $"Rebuilding ROM (walk + re-encode, a few seconds)…";
-        UseWaitCursor = true;
-        Application.DoEvents(); // flush the status text before the blocking rebuild
-        RomWriter.Report rep;
-        string ucodeNote = "", companion = "";
-        // Microcode RAW ops are pre-baked into _ucodeBase (offset-neutral in-place
-        // splices over the pristine _rom) - they never disturb the bound section's
-        // bytes (raw hits sit outside every decoded payload), so the main Rebuild
-        // runs on the ucode base when one is queued.
-        byte[] baseRom = _ucodeBase ?? _rom;
+        // The AGESA copy is only safe when every rebuilt section lies OUTSIDE [lo, lo+len); one inside
+        // would mix source and target bytes, so refuse.
+        if (_agesaBase != null)
+        {
+            var inside = new List<string>();
+            void Chk(string what, int off) { if (off >= _agesaLo && off < _agesaLo + _agesaLen) inside.Add($"{what} @0x{off:X8}"); }
+            Chk("bound section", _secOff);
+            foreach (var doc in new[] { _setupDoc, _amitseDoc })
+                if (doc != null && doc.Edits.Count > 0 && doc.CanRomWrite && doc.SecRomOff >= 0) Chk(doc.Desc + " section", doc.SecRomOff);
+            foreach (var k in _img.Sections.Keys) Chk("image section", k);
+            foreach (var k in _img.Logo.Keys) Chk("logo section", k);
+            if (inside.Count > 0)
+            {
+                _statusLabel.Text = $"ROM save failed: AGESA swap replaced low region [0x{_agesaLo:X8}, +0x{_agesaLen:X8}) and " +
+                    $"{string.Join(", ", inside)} lies inside it - rebuilt sections cannot overlap the AGESA region";
+                return;
+            }
+        }
+        _romSaving = true;
         try
         {
-            rep = RomWriter.Rebuild(baseRom, _secOff, _work, _decOff, evs, _imgPatches.Count > 0 ? _imgPatches : null);
-            // Companion docs (SetupData/AMITSE): the bind-time write-back mapping
-            // (BlobDoc.SecRomOff/DecOff/CanRomWrite, attached by TryOpen) lets these
-            // same-size patches go back into their OWN sections — menu retargets
-            // (AMITSE form ids) and fingerprint edits then reach the flashed image
-            // instead of dying with the session. Sequential Rebuilds compose; gap
-            // mode keeps section sizes, so the offsets the image/logo loops use
-            // stay valid (same sequencing caveat as those loops — a companion doc
-            // never grows, only the main section can shift later bytes). Sections
-            // that were not re-encodable at bind time (raw / inner-file candidates)
-            // stay blob-export-only; each companion fails independently.
+        _statusLabel.Text = $"Rebuilding ROM (walk + re-encode, a few seconds)…";
+        UseWaitCursor = true;
+        _status.Update(); // repaint just the status line before the blocking rebuild. NOT
+                          // Application.DoEvents(): a full message pump here could dispatch a queued
+                          // second Save and re-enter this method mid-rebuild.
+        RomWriter.Report rep;
+        string ucodeNote = "", companion = "", agesaNote = "";
+        // Base ROM: AGESA result, else microcode raw base, else the pristine ROM. The first two never
+        // coexist.
+        byte[] baseRom = _agesaBase ?? _ucodeBase ?? _rom;
+        try
+        {
+            // One rebuild per edited section, highest offset first: a section that grows only moves
+            // what lies after it.
+            byte[] cur = baseRom;
+            RomWriter.Report? main = null;
+            var warns = new List<string>();
             int compIn = 0, compSkip = 0;
+            var none = new List<SpliceEvent>();
+            RomWriter.Report Rebuild(int sec, byte[] data, int decOff, List<SpliceEvent> splices, List<RomWriter.BlobPatch>? patches = null)
+            {
+                var one = RomWriter.Rebuild(cur, sec, data, decOff, splices, patches);
+                cur = one.Rom;
+                warns.AddRange(one.Warnings);
+                return one;
+            }
+            var jobs = new List<(int Off, Action Run)>
+            {
+                (_secOff, () => main = Rebuild(_secOff, _work, _decOff, evs, _img.Patches.Count > 0 ? _img.Patches : null)),
+            };
+            // SetupData/AMITSE edits (same size) go back into their own sections; each one fails
+            // independently. Sections not re-encodable at bind time stay blob-export only.
+            var compSecs = new HashSet<int>();
             foreach (var doc in new[] { _setupDoc, _amitseDoc })
             {
                 if (doc == null || doc.Edits.Count == 0) continue;
                 if (!doc.CanRomWrite || doc.SecRomOff < 0) { compSkip += doc.Edits.Count; continue; }
-                try
+                compSecs.Add(doc.SecRomOff);
+                jobs.Add((doc.SecRomOff, () =>
                 {
-                    rep = RomWriter.Rebuild(rep.Rom, doc.SecRomOff, doc.Work, doc.DecOff, new List<SpliceEvent>());
-                    foreach (var w in rep.Warnings) Console.WriteLine("romsave warn: " + w);
-                    compIn += doc.Edits.Count;
-                }
-                catch (Exception ex)
-                {
-                    compSkip += doc.Edits.Count;
-                    Console.WriteLine($"romsave companion skip ({doc.Desc}): {ex.Message}");
-                }
+                    try
+                    {
+                        Rebuild(doc.SecRomOff, doc.Work, doc.DecOff, none);
+                        compIn += doc.Edits.Count;
+                    }
+                    catch (Exception ex)
+                    {
+                        compSkip += doc.Edits.Count;
+                        Console.WriteLine($"romsave companion skip ({doc.Desc}): {ex.Message}");
+                    }
+                }));
             }
+            // Image edits start from the section's original content, unless a companion edit above
+            // already rewrote that section.
+            foreach (var (sec, sw) in _img.Sections)
+                jobs.Add((sec, () =>
+                {
+                    byte[] data = sw.Orig;
+                    if (compSecs.Contains(sec))
+                        data = FfSecDecode.Decode(cur, sec, out _, out string? why, out _)
+                            ?? throw new InvalidOperationException($"section 0x{sec:X8} did not decode after the setup data edit: {why}");
+                    Rebuild(sec, data, 0, sw.Splices, sw.Patches);
+                }));
+            foreach (var (sec, content) in _img.Logo) jobs.Add((sec, () => Rebuild(sec, content, 0, none)));
+            foreach (var job in jobs.OrderByDescending(j => j.Off)) job.Run();   // stable: keeps companion before image
+            rep = main!;
+            rep.Rom = cur;
+            rep.Warnings.Clear();
+            rep.Warnings.AddRange(warns);
             if (compIn + compSkip > 0)
                 companion = $" | companion docs: {compIn} edit(s) written back" +
                     (compSkip > 0 ? $", {compSkip} skipped (section not re-encodable / rebuild failed)" : "");
-            // ROM-wide off-target image work: per-owning-section Rebuilds over the
-            // already-rebuilt ROM. Each entry carries that section's PRISTINE decoded
-            // blob (GallerySwap commits regions in place, so clearing a swap must
-            // rebuild from the pristine base) + the section-local patch list. Gap mode
-            // keeps section sizes, so offsets stay valid across sequential rebuilds -
-            // same sequencing caveat as the logo loop (a GROWN section shifts bytes
-            // after it; warnings surface that).
-            foreach (var (sec, sw) in _imgSecWork)
-            {
-                rep = RomWriter.Rebuild(rep.Rom, sec, sw.Orig, 0, new List<SpliceEvent>(), sw.Patches);
-                foreach (var w in rep.Warnings) Console.WriteLine("romsave warn: " + w);
-            }
-            // Logo-type image targets: content-replacement Rebuilds over the rebuilt ROM.
-            // The target section lies before the blob target and gap mode keeps section
-            // sizes, so the section offset stays valid (a GROWN shift only moves bytes
-            // AFTER the blob) - same sequencing as the CLI ImageSwapMode orchestrator.
-            foreach (var (logoSec, lv) in _imgLogoWork)
-            {
-                rep = RomWriter.Rebuild(rep.Rom, logoSec, lv.New, 0, new List<SpliceEvent>(), null);
-                foreach (var w in rep.Warnings) Console.WriteLine("romsave warn: " + w);
-            }
-            // Microcode compressed-section replay (last writer wins - ucode spans are
-            // blind writes over the final image). deltaOf corrects op coordinates for
-            // in-session edits/splices that land BEFORE the span inside the BOUND
-            // section; ops on other sections assume those sections were not grown by
-            // the off-target loops (same caveat class as _imgSecWork sequencing).
+            if (_img.Count > 0) companion += $" | {_img.Count} image edit(s)";
+            // Replay microcode in compressed sections as final writes. deltaOf corrects for edits
+            // before the span in the bound section; other sections are assumed not to have grown.
             if (_ucodeBase != null && _ucodeSecOps.Count > 0)
             {
                 int bSec = _secOff, bDec = _decOff;
@@ -1363,6 +1331,8 @@ sealed partial class HiiEditorForm : Form
             }
             else if (_ucodeBase != null)
                 ucodeNote = $" | microcode: {_ucodeSwaps} swap(s) from {_ucodeSrcName} (raw, pre-baked)";
+            if (_agesaBase != null)
+                agesaNote = $" | agesa: {_agesaLen:N0} B low region swapped from {_agesaSrcName}";
         }
         catch (Exception ex)
         {
@@ -1374,9 +1344,7 @@ sealed partial class HiiEditorForm : Form
         using (var dlg = new SaveFileDialog
         {
             Title = "Save edited ROM",
-            // Default = the loaded file's FULL name + ".edited.ROM" — version-suffixed
-            // extensions (.F4b, .170, .CAP) carry board/version meaning and must not
-            // be stripped (GetFileNameWithoutExtension would eat them).
+            // Keep the full file name: extensions such as .F4b, .170 and .CAP carry meaning.
             FileName = DialogDir.RomPath.Length > 0
                 ? Path.GetFileName(DialogDir.RomPath) + ".edited.ROM"
                 : "bios.saved.ROM",
@@ -1387,24 +1355,20 @@ sealed partial class HiiEditorForm : Form
             if (dlg.ShowDialog(this) != DialogResult.OK) { UpdateStatus(); return; }
             File.WriteAllBytes(dlg.FileName, rep.Rom);
             string warnNote = rep.Warnings.Count > 0 ? $" | {rep.Warnings.Count} warning(s), first: {rep.Warnings[0]}" : "";
-            _statusLabel.Text = $"Saved ROM {rep.Rom.Length:N0} bytes → {dlg.FileName} ({rep.Desc}{companion}{ucodeNote}{warnNote})";
+            _statusLabel.Text = $"Saved ROM {rep.Rom.Length:N0} bytes → {dlg.FileName} ({rep.Desc}{companion}{agesaNote}{ucodeNote}{warnNote})";
             foreach (var w in rep.Warnings) Console.WriteLine("romsave warn: " + w);
         }
+        }
+        finally { _romSaving = false; }
     }
 
-    // Customize hub (Ctrl+I). NOTE: the editor's _orig is the carved Setup blob, NOT
-    // the whole decoded section — image slots live across the FULL section blob, so
-    // this decodes that section itself (once, cached) and the hub scans it. Slot/patch
-    // offsets are in full-decoded-blob coordinates; RomWriter.Rebuild translates them
-    // through acted splice deltas at save time (same coordinate space as `full` there).
+    // Customize hub (Ctrl+I). _orig is only the Setup blob, but image slots span the FULL decoded
+    // section, so decode that once and cache it.
     byte[]? _imgBlob;
 
     byte[]? DecodeTargetSection()
     {
-        // Decode just this one section via the shared FfSecDecode helper (full codec
-        // set: type-01 Tiano/EFI11/AMI-LZMA/LZMAF86/RAW + GUID LZMA/Tiano/AMD-Zlib,
-        // census-verified on the 14-ROM matrix). A full FfWalker walk would decode
-        // every section in the image just for this.
+        // Decode just this section instead of walking the whole image.
         if (_rom == null || _secOff < 0) return null;
         var dec = FfSecDecode.Decode(_rom, _secOff, out string? codec, out string? warn, out _);
         if (dec != null) Console.WriteLine($"decode-target: 0x{_secOff:X8} codec={codec} -> {dec.Length:N0} B");
@@ -1419,7 +1383,7 @@ sealed partial class HiiEditorForm : Form
             _statusLabel.Text = "Customize needs a ROM-opened blob (this one is standalone)";
             return;
         }
-        if (_imgForm != null) { _imgForm.Activate(); return; }
+        if (_imgForm != null) { _imgForm.Show(); _imgForm.Activate(); return; }
         try
         {
             if (_imgBlob == null)
@@ -1433,8 +1397,7 @@ sealed partial class HiiEditorForm : Form
                     return;
                 }
             }
-            _imgForm = new CustomizeForm(_imgBlob, $"ROM section 0x{_secOff:X8} decoded ({_imgBlob.Length:N0} B)", _imgPatches, () => SaveRom(), _rom, _secOff);
-            _imgForm.SetEditorSpliceTarget(_imgSplices, _imgLogoWork, _imgSecWork);
+            _imgForm = new CustomizeForm(_imgBlob, $"ROM section 0x{_secOff:X8} decoded ({_imgBlob.Length:N0} B)", _img, () => SaveRom(), _rom, _secOff);
             _imgForm.FormClosed += (_, _) => _imgForm = null;
             _imgForm.Show(this);
         }
@@ -1445,13 +1408,32 @@ sealed partial class HiiEditorForm : Form
         }
     }
 
-    // ================= microcode swap (Ctrl+M) =================
+    // ================= microcode / AGESA swap (Ctrl+M) =================
 
     void OpenUcodeSwap()
     {
         if (_rom == null || _secOff < 0)
         {
             _statusLabel.Text = "Microcode swap needs a ROM-opened blob (this one is standalone)";
+            return;
+        }
+        // ROMs with AMD directories in the low 16 MB go to the AGESA dialog; the rest go to microcode.
+        if (AgesaSwap.ParseLowDirs(_rom).Count > 0)
+        {
+            if (_agesaForm != null) { _agesaForm.Activate(); return; }
+            try
+            {
+                // Plans against the PRISTINE _rom, like the microcode dialog (the low
+                // region sits outside every decoded payload, so edits cannot affect it).
+                _agesaForm = new AgesaSwapForm(_rom, _romName ?? "ROM", ApplyAgesaSwap);
+                _agesaForm.FormClosed += (_, _) => _agesaForm = null;
+                _agesaForm.Show(this);
+            }
+            catch (Exception ex)
+            {
+                _agesaForm = null;
+                _statusLabel.Text = "AGESA dialog failed: " + ex.Message;
+            }
             return;
         }
         if (_ucodeForm != null) { _ucodeForm.Activate(); return; }
@@ -1470,9 +1452,27 @@ sealed partial class HiiEditorForm : Form
         }
     }
 
-    /// <summary>Queue a microcode swap plan (from UcodeSwapForm). Wholesale replacement:
-    /// every plan runs against the pristine _rom, so applying another source simply
-    /// swaps the bucket - idempotent by construction.</summary>
+    /// <summary>Queue an AGESA plan, replacing any earlier one. SaveRom uses _agesaBase after its
+    /// region check.</summary>
+    public void ApplyAgesaSwap(AgesaSwap.SwapResult r, string srcName)
+    {
+        if (r.NoOp)
+        {
+            // Wholesale semantics: a no-op source also REPLACES any queued plan.
+            _agesaBase = null; _agesaSrcName = ""; _agesaLines.Clear(); _agesaLo = 0; _agesaLen = 0;
+            _statusLabel.Text = $"AGESA: {srcName}'s low region is already identical - no AGESA work queued";
+            return;
+        }
+        _agesaBase = r.Rom;
+        _agesaLo = r.DstBase;
+        _agesaLen = r.RegionLen;
+        _agesaSrcName = srcName;
+        _agesaLines = r.Lines;
+        _statusLabel.Text = $"AGESA: low region swapped from {srcName} " +
+            $"({_agesaLen:N0} bytes, AGESA {r.DstVer} <- {r.SrcVer}) - applies on Save ROM (Ctrl+R)";
+    }
+
+    /// <summary>Queue a microcode plan, replacing any earlier one.</summary>
     public void ApplyUcodeSwap(UcodeSwap.SwapResult r, string srcName)
     {
         if (r.NoOp)
@@ -1492,12 +1492,8 @@ sealed partial class HiiEditorForm : Form
             " - applies on Save ROM (Ctrl+R)";
     }
 
-    // Byte delta that in-session work introduces BEFORE a ucode op's span, inside the
-    // bound section (op coordinates are pristine-decode coords; _edits and the merged
-    // splice list are _work coords). An event whose whole old range ends at or before
-    // the span shifts everything after it by (new - old). Events later SKIPPED by
-    // Materialize's prev-check are still counted here - a mild over-count, same caveat
-    // class as the splice prev-mismatch warnings.
+    // Bytes that in-session work adds before an op's span in the bound section. Events later skipped
+    // by the prev-check are still counted.
     int UcodeSpanDelta(UcodeSwap.SecOp op, List<SpliceEvent> evs)
     {
         int spanWork = op.SpanStart - _decOff;
@@ -1509,11 +1505,9 @@ sealed partial class HiiEditorForm : Form
 
     void SaveLog()
     {
-        _imgForm?.ResyncImageSplices();
         var evs = _bmodel != null ? Splicer.DeriveSplices(_bmodel) : new List<SpliceEvent>();
         int sdEdits = _setupDoc?.Edits.Count ?? 0, amEdits = _amitseDoc?.Edits.Count ?? 0;
-        int secImg = 0; foreach (var kv in _imgSecWork) secImg += kv.Value.Patches.Count;
-        if (_edits.Count == 0 && evs.Count == 0 && sdEdits == 0 && amEdits == 0 && _imgPatches.Count == 0 && secImg == 0 && _ucodeBase == null)
+        if (_edits.Count == 0 && evs.Count == 0 && sdEdits == 0 && amEdits == 0 && _img.Count == 0 && _ucodeBase == null && _agesaBase == null)
         {
             _statusLabel.Text = "No modifications have been done.";
             return;
@@ -1526,13 +1520,13 @@ sealed partial class HiiEditorForm : Form
             InitialDirectory = DialogDir.Pick(DialogDir.RomDir),
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        int total = _edits.Count + evs.Count + sdEdits + amEdits + _imgPatches.Count + secImg + _ucodeSwaps;
+        int total = _edits.Count + evs.Count + sdEdits + amEdits + _img.Count + _ucodeSwaps + (_agesaBase != null ? 1 : 0);
         var sb = new StringBuilder();
         sb.AppendLine("HII edit changelog");
         sb.AppendLine($"Source: {_srcDesc}");
         sb.AppendLine($"Blob size: {_work.Length:N0} bytes");
         sb.AppendLine($"Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-        sb.AppendLine($"Edits: {total} (IFR {_edits.Count}, splices {evs.Count}, setupdata {sdEdits}, AMITSE {amEdits}, image edits {_imgPatches.Count}{(secImg > 0 ? $" + {secImg} off-target" : "")}{(_ucodeSwaps > 0 ? $", microcode {_ucodeSwaps}" : "")})");
+        sb.AppendLine($"Edits: {total} (IFR {_edits.Count}, splices {evs.Count}, setupdata {sdEdits}, AMITSE {amEdits}, image edits {_img.Count}{(_ucodeSwaps > 0 ? $", microcode {_ucodeSwaps}" : "")}{(_agesaBase != null ? ", agesa low-region swap 1" : "")})");
         sb.AppendLine();
         int i = 1;
         if (_edits.Count > 0)
@@ -1563,19 +1557,16 @@ sealed partial class HiiEditorForm : Form
                 sb.AppendLine($"[{i++}] {_amitseDoc.Desc}+0x{e.Off:X8}: {HexU.ToHex(e.Prev)} -> {HexU.ToHex(e.New)} — {e.Desc}");
             sb.AppendLine();
         }
-        if (_imgPatches.Count > 0)
+        if (_img.Count > 0)
         {
             sb.AppendLine("== Image/color edits (applied on ROM save; NOT part of the blob export) ==");
-            foreach (var p in _imgPatches.OrderBy(p => p.Off))
-                sb.AppendLine($"[{i++}] {p.What} @ blob+0x{p.Off:X8}: {p.Data.Length:N0} framed byte(s)");
+            foreach (var line in _img.Log) sb.AppendLine($"[{i++}] {line}");
             sb.AppendLine();
         }
-        if (secImg > 0)
+        if (_agesaBase != null)
         {
-            sb.AppendLine("== Off-target image edits (ROM-wide mode; each section rebuilt on ROM save) ==");
-            foreach (var kv in _imgSecWork.OrderBy(x => x.Key))
-                foreach (var p in kv.Value.Patches)
-                    sb.AppendLine($"[{i++}] {p.What} @ sec 0x{kv.Key:X8} +0x{p.Off:X8}: {p.Data.Length:N0} framed byte(s)");
+            sb.AppendLine($"== AGESA low-region swap (source: {_agesaSrcName}; region [0x{_agesaLo:X8}, +0x{_agesaLen:X8}); applied on ROM save) ==");
+            foreach (var l in _agesaLines) sb.AppendLine(l);
             sb.AppendLine();
         }
         if (_ucodeBase != null)
@@ -1674,9 +1665,8 @@ sealed partial class HiiEditorForm : Form
             _statusLabel.Text = $"Form 0x{fid:X4} not found in this package";
     }
 
-    // Browser -> editor handoff: focus the structure tree on the form package that
-    // owns `fo` (expand, build the setup tree, select the form node). Mirrors GotoForm
-    // but locates the package via the browser model's PkgOff instead of an IfrOp.
+    // Focus the structure tree on the package that owns `fo`, found through the browser model's
+    // PkgOff.
     public void EditorFocusForm(BForm fo)
     {
         FormPackageRec? rec = null;

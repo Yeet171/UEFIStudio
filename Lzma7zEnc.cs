@@ -1,38 +1,14 @@
 // Provenance: 1:1 C# transliteration of 7-Zip 26.02 C (LzmaEnc.c / LzFind.c / LzHash.h) - upstream Igor Pavlov, public domain. See THIRD-PARTY-NOTICES.txt item 1.
 namespace BiosEditor;
 
-/// <summary>
-/// LZMA1 encoder — faithful C# port of the 7-Zip 26.02 C encoder (ST path, direct input).
-///
-/// Transliterated 1:1 from the 7-Zip 26.02 sources (diag/7zsrc-dl/C):
-///   LzmaEnc.c  — props/normalize, range encoder, price tables, GetOptimum (Viterbi),
-///                CodeOneBlock emission, Flush/WriteEndMarker.
-///   LzFind.c   — Bt4 single-thread match finder (HASH4_CALC, GetMatchesSpec1,
-///                SkipMatchesSpec), direct-input window model.
-///   LzHash.h   — kHash2Size/kHash3Size/kLzHash_CrcShift_1.
-///
-/// VERIFIED byte-identical to factory payload streams on:
-///   ASRock Z890 Taichi OCF (Intel)  and  ASUS ROG Crosshair X670E Gene (AMD).
-/// The C reference harness proved: factory == 7-Zip 26.02 LZMA1 @ level 5
-/// (algo=1 optimal, fb=32, mc=32, btMode=1, numHashBytes=4, 16 MiB dict, lc3/lp0/pb2,
-/// no end mark) AND that numThreads=1 output == numThreads=2 output == factory on both
-/// blobs. The MT finder layer (LzFindMt/LzFindOpt/Threads) IS ported now — see
-/// Lzma7zEnc.Mt.cs; pass numThreads > 1 to Encode/EncodeStream to engage it. Output is
-/// byte-identical to the ST path (C MT == C ST was proven on the corpus; the C# MT port
-/// shares MatchFinderCreate and the encoder core with the ST path, so C# MT == C# ST).
-///
-/// Scope / fixed assumptions (anything else falls back to the greedy LzmaEncoder):
-///   - one-shot in-memory encode of a contiguous buffer (directInput model, no MoveBlock;
-///     MatchFinder_Normalize3 omitted — it needs pos==0, i.e. a 4 GiB input, impossible
-///     for byte[]),
-///   - algo=1 (optimal parser; GetOptimumFast/fastMode not ported), writeEndMark=false,
-///   - lc/lp/pb/dictSize are parameters; the frame header (props byte, dict LE32,
-///     usize LE64) is emitted by Encode() so RomWriter framing checks still apply.
-///
-/// Arithmetic: every UInt32/UInt64 in the C source maps to uint/ulong with C's wrapping
-/// semantics (project builds unchecked). `unsigned` → uint, `ptrdiff_t` → int (inputs
-/// are far below 2 GiB), CLzRef → uint (son entries live in _hash past _sonOff).
-/// </summary>
+/// <summary>LZMA1 encoder: faithful C# port of the 7-Zip 26.02 C encoder (LzmaEnc.c, LzFind.c Bt4,
+/// LzHash.h), direct input. The MT match finder is in Lzma7zEnc.Mt.cs.
+/// Byte-identical to factory streams at level 5: algo=1, fb=32, mc=32, btMode=1, numHashBytes=4, 16 MiB
+/// dict, lc3/lp0/pb2, no end mark.
+/// Scope: one-shot in-memory encode, optimal parser only, no end mark. MatchFinder_Normalize3 is
+/// omitted (needs a 4 GiB input). Encode() emits the frame header.
+/// C's UInt32/UInt64 map to uint/ulong with wrapping (unchecked build); CLzRef -> uint, with son
+/// entries in _hash past _sonOff.</summary>
 internal static class Lzma7zTables
 {
     // MatchFinder_Construct crc table (kCrcPoly 0xEDB88320), built once.
@@ -152,7 +128,7 @@ internal sealed partial class Lzma7zEnc
     uint _additionalOffset;
     uint _pbMask, _lpMask;
     uint _lc, _lp, _pb;
-    readonly uint _numFastBytes = 32;  // fb, level-5 class (clamped [5,271] in C)
+    uint _numFastBytes = 32;  // fb, level-5 class
     bool _writeEndMark;
     bool _finished;
     bool _needInit;   // C: p->needInit — set by AllocAndInit, consumed by the first CodeOneBlock
@@ -166,9 +142,8 @@ internal sealed partial class Lzma7zEnc
     byte[] _out = Array.Empty<byte>();
     int _outLen;
 
-    // RC decision log (diagnostic): (tag, off, bit) for every binary coding decision, in
-    // coding order. Tags registered by RegisterRcArrays; the decoder side mirrors this with
-    // Lzma.RcBitLog (Program.cs maps decoder region indices into this (tag, off) space).
+    // Diagnostic log of every coding decision as (tag, off, bit). The decoder side mirrors it with
+    // Lzma.RcBitLog.
     static readonly Dictionary<ushort[], string> _rcArrNames = new Dictionary<ushort[], string>();
     int _rcLogCount;
     public static Action<string, int, int>? RcOpLog;
@@ -256,25 +231,12 @@ internal sealed partial class Lzma7zEnc
 
     // ================= public API =================
 
-    /// <summary>
-    /// Encoder engine selection. Default true: when lzma7zenc.dll (native 7-Zip
-    /// 26.02 one-shot LzmaEncode, see native/lzma7zenc/ + Lzma7zNative.cs) loads,
-    /// every public encode goes native — ~30% faster than the managed MT core on
-    /// large blobs (f4b: 3.5 s vs 4.6 s) and byte-identical (corpus + ROM ladders).
-    /// A missing/broken DLL auto-falls-back to the managed engine, so this is safe
-    /// to leave on. Force managed with --engine=cs (A/B verification).
-    /// </summary>
+    /// <summary>Use the native engine (lzma7zenc.dll, see Lzma7zNative.cs) when it loads: faster and
+    /// byte-identical, with automatic fallback to managed. --engine=cs forces managed.</summary>
     public static bool UseNativeEngine = true;
 
-    /// <summary>
-    /// Match-finder thread count (default 2 = the saturating value; both engines
-    /// are byte-identical to single-threaded at any count — corpus 15/15 for the
-    /// managed MT layer at 2/4/8, C-reference cross-checks, ROM-level F4b/X670E).
-    /// Like C (LzmaEnc.c:2700), the number only TOGGLES the MT pipeline: the layer
-    /// always runs exactly 2 worker threads (hash + BT) beside the serial LZ
-    /// thread, so 4/8 add nothing. 1 = single-threaded. Set with --mt N on the
-    /// command line; read by every Lzma7zEnc save/swap/encrt call site.
-    /// </summary>
+    /// <summary>Match-finder threads (--mt N). Any value > 1 only enables the MT pipeline, which always
+    /// runs 2 workers; 1 = single-threaded. Output is identical at any count.</summary>
     public static int MtThreads = 2;
 
     /// <summary>One-shot encode; returns the framed payload [props][dict LE32][usize LE64][stream].</summary>
@@ -283,17 +245,23 @@ internal sealed partial class Lzma7zEnc
 
     public static byte[] Encode(byte[] input, int off, int len, int lc, int lp, int pb, uint dicSize, bool writeEndMark, int numThreads = 1)
     {
-        // Native engine first: same one-shot LzmaEncode call the C reference
-        // harness used, byte-identical stream, shared 13-byte framing below.
-        // off is vestigial (EncodeCore ignores it; every call site passes 0),
-        // so any off != 0 falls through to the managed path. TryEncode returns
-        // false when the DLL is absent or the encoder errors -> managed fallback.
+        // Native engine first. off is vestigial (always 0). TryEncode returns false if the DLL is
+        // absent or errors -> managed fallback.
         if (off == 0 && UseNativeEngine && Lzma7zNative.TryEncode(input, (uint)len, lc, lp, pb, dicSize,
                 numThreads, writeEndMark, out byte[] stream, out uint streamLen))
             return Frame(stream, (int)streamLen, lc, lp, pb, dicSize, (uint)len);
 
         var e = new Lzma7zEnc();
         e.EncodeCore(input, off, len, lc, lp, pb, dicSize, writeEndMark, numThreads);
+        return e.BuildFramed();
+    }
+
+    /// <summary>Longest match search (fb 273): slower and not factory-identical, but a little smaller.
+    /// For streams that miss their fixed length by a few bytes. Managed engine only.</summary>
+    public static byte[] EncodeSmallest(byte[] input, int lc, int lp, int pb, uint dicSize, bool writeEndMark)
+    {
+        var e = new Lzma7zEnc { _numFastBytes = LZMA_MATCH_LEN_MAX };
+        e.EncodeCore(input, 0, input.Length, lc, lp, pb, dicSize, writeEndMark, 1);
         return e.BuildFramed();
     }
 
@@ -317,12 +285,8 @@ internal sealed partial class Lzma7zEnc
 
     byte[] BuildFramed() => Frame(_out, _outLen, (int)_lc, (int)_lp, (int)_pb, _dictSize, _srcLen);
 
-    /// <summary>
-    /// 13-byte LZMA1 header + stream — single-sourced for BOTH engines (managed
-    /// BuildFramed and the native dispatch in Encode/EncodeStream), so framing can
-    /// never diverge between them. Header = LzmaEnc_WriteProperties semantics:
-    /// [props byte][(dict rounded LE32)][usize LE64].
-    /// </summary>
+    /// <summary>13-byte LZMA1 header + stream, shared by both engines: [props byte][dict rounded
+    /// LE32][usize LE64].</summary>
     static byte[] Frame(byte[] stream, int n, int lc, int lp, int pb, uint dictSize, uint srcLen)
     {
         var framed = new byte[13 + n];
@@ -358,13 +322,8 @@ internal sealed partial class Lzma7zEnc
     {
         if (lc > 8 || lp > 4 || pb > 4) throw new ArgumentOutOfRangeException(nameof(lc), "lc/lp/pb out of range");
 
-        // Memory discipline: the big arrays below (_hash ~202 MB at dic 16 MB, _out ~1.5x input)
-        // land on the LOH, and workstation GC skips Gen2 under allocation pressure alone - so
-        // back-to-back encodes (marked -> unmarked ladder step, --romsave stages, repeated GUI
-        // saves) stacked ~250 MB each with ZERO reclaim steps: measured 1.2 GB private peak on a
-        // 67 MB F4b ladder (2026-12-19, diag/memsample.ps1). A forced blocking Gen2 here reclaims
-        // the previous encode's now-unreachable arrays (plus stale decode/surgery intermediates)
-        // before the new commit. Cost: one pause inside the already-frozen 12-45 s save window.
+        // The arrays below are large LOH allocations (~250 MB per encode) that the GC does not reclaim
+        // between back-to-back encodes, so force a blocking Gen2 first.
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
 
         _data = input;
@@ -372,10 +331,8 @@ internal sealed partial class Lzma7zEnc
         _lc = (uint)lc; _lp = (uint)lp; _pb = (uint)pb;
         _dictSize = dicSize;
         _writeEndMark = writeEndMark;
-        // C LzmaEnc.c:2700: mtMode = multiThread && !fastMode && btMode. Our fixed config
-        // (algo=1 optimal, btMode=1) qualifies whenever numThreads > 1. Like C, the worker
-        // thread count is fixed at 2 (hash + BT) regardless of the requested numThreads —
-        // >1 only toggles the pipeline on.
+        // C LzmaEnc.c:2700: mtMode = multiThread && !fastMode && btMode; the last two always hold
+        // here.
         _mtMode = numThreads > 1;
         _pbMask = (1u << pb) - 1;
         _lpMask = (0x100u << lp) - (0x100u >> lc);
@@ -392,9 +349,8 @@ internal sealed partial class Lzma7zEnc
             _distTableSize = i * 2;
         }
 
-        // LzmaEnc_Alloc -> MatchFinder_Create(dictSize, beforeSize=kNumOpts, numFastBytes, LZMA_MATCH_LEN_MAX+1)
-        // MT: MatchFinderMt_Create — same finder geometry plus the hash/bt pipeline buffers
-        // and the two worker threads (LzFindMt.c 856).
+        // LzmaEnc_Alloc -> MatchFinder_Create(dictSize, kNumOpts, numFastBytes, LZMA_MATCH_LEN_MAX+1);
+        // MT adds the pipeline buffers and workers.
         if (_mtMode) MatchFinderMtCreate(dicSize, kNumOpts, _numFastBytes, LZMA_MATCH_LEN_MAX + 1);
         else MatchFinderCreate(dicSize, kNumOpts, _numFastBytes, LZMA_MATCH_LEN_MAX + 1, (ulong)len);
 
@@ -513,7 +469,7 @@ internal sealed partial class Lzma7zEnc
         if (keepAddBufferAfter < 4) keepAddBufferAfter = 4; // numHashBytes
         _keepSizeAfter = keepAddBufferAfter;                // 304 for our settings
         _matchMaxLen = matchMaxLen;                         // fb = 32
-        _cutValue = 32;                                     // MFB.cutValue = props.mc (level 5)
+        _cutValue = 16 + _numFastBytes / 2;                 // MFB.cutValue = props.mc (level 5: 32)
 
         uint hs = GetHashMask(historySize);
         uint hsCur = hs;
@@ -603,9 +559,8 @@ internal sealed partial class Lzma7zEnc
 
     void MatchFinderCheckLimits()
     {
-        // directInput: NeedMove()==0; ReadBlock is a no-op once _streamEndWasReached (always,
-        // for inputs < 4 GiB). pos == kMaxValForNormalize(0) needs a 4 GiB wrap — unreachable
-        // for byte[] inputs — so MatchFinder_Normalize3 is omitted by design.
+        // Direct input: no move or read needed, and MatchFinder_Normalize3 is unreachable for byte[]
+        // inputs.
         if (_cyclicBufferPos == _cyclicBufferSize) _cyclicBufferPos = 0;
         MatchFinderSetLimits();
     }
@@ -1048,11 +1003,8 @@ internal sealed partial class Lzma7zEnc
         _rcRange = range;
     }
 
-    // LenEnc_Encode (LzmaEnc.c 934-967). probsOff mirrors the C `probs` pointer: it starts at
-    // low[0] and advances by kLenNumLowSymbols ONLY on the sym>=8 path, so the trailing
-    // RC_BIT_0 and the 3-bit tree land at the path-correct base — low[0 + ps*16] for sym<8,
-    // low[8 + ps*16] for sym>=8. (The old draft pinned the base at 8+ps*16 and skipped the
-    // RC_BIT_0 entirely for sym<8 — both wrong.)
+    // LenEnc_Encode (LzmaEnc.c 934-967). probsOff mirrors C's `probs` pointer: it advances by
+    // kLenNumLowSymbols ONLY when sym >= 8, so the final RC_BIT_0 and 3-bit tree use the right base.
     void LenEncEncode(ushort[] low, ushort[] high, uint sym, uint posState)
     {
         uint range = _rcRange;
@@ -1110,9 +1062,8 @@ internal sealed partial class Lzma7zEnc
     uint GetPrice0(uint prob) => _probPrices[prob >> kNumMoveReducingBits];
     uint GetPrice1(uint prob) => _probPrices[(prob ^ (kBitModelTotal - 1)) >> kNumMoveReducingBits];
 
-    // LitEnc_GetPrice (LzmaEnc.c 874-886). C passes `probs` as a POINTER (LIT_PROBS(...) =
-    // litProbs + 3*(((pos<<8)+prevByte)&lpMask)<<lc); the draft passes that offset separately
-    // as baseOff, so every probs[] index here must add it.
+    // LitEnc_GetPrice (LzmaEnc.c 874-886). C passes `probs` as a pointer; here every index must add
+    // baseOff.
     uint LitGetPrice(ushort[] probs, int baseOff, uint sym)
     {
         uint price = 0;
@@ -1181,9 +1132,8 @@ internal sealed partial class Lzma7zEnc
                 const int baseOff = kLenNumLowSymbols * 2; // 16
                 i -= kLenNumLowSymbols * 2 - 1;
                 i >>= 1;
-                // C carries b = GET_PRICEa_1(low[0]) from the first block, then (line 1036)
-                // b += GET_PRICEa_1(low[8]). The GET_PRICEa_0(low[8]) term belongs to `c`
-                // (the sym>=8 & sym<16 start price) only — NOT to b (the sym>=16 high path).
+                // b = GET_PRICEa_1(low[0]) + GET_PRICEa_1(low[8]) (C line 1036). GET_PRICEa_0(low[8])
+                // belongs to `c` only.
                 uint b = GetPrice1(low[0]) + GetPrice1(low[kLenNumLowSymbols]);
                 do
                 {
@@ -2204,10 +2154,8 @@ internal sealed partial class Lzma7zEnc
                 else
                 {
                     range = RcBit1(_isMatch, isMatchOff, range);
-                    // isRep chain — C 2483-2484 does RC_BIT_PRE(isRep[state]) BEFORE the branch;
-                    // PRE only reads ttt/newBound, so the full op lives in each branch:
-                    // RC_BIT_1 for rep (C 2488), RC_BIT_0 for new (C 2552). Emitting the PRE as a
-                    // full op here doubled the isRep write on NEW matches (bit 1 then bit 0).
+                    // C 2483-2484: RC_BIT_PRE(isRep) only reads, so the full op is emitted once inside
+                    // each branch (1 = rep, 0 = new).
                     {
                         if (dist < LZMA_NUM_REPS)
                         {
@@ -2215,19 +2163,14 @@ internal sealed partial class Lzma7zEnc
                             range = RcBit1(_isRep, isRepOff, range); // C 2484 PRE + 2488 RC_BIT_1
                             int repG = 0;
                             int g0Off = (int)_state;
-                            // C 2490: RC_BIT_PRE(isRepG0) before the branch; the full op is
-                            // RC_BIT_0 (C 2493, rep0) or RC_BIT_1 (C 2508, rep1/2/3) inside it.
-                            // Emitting the PRE as a full op here doubled the isRepG0 write on
-                            // rep1/2/3 (bit 0 then bit 1), desyncing the decoder's rep branch.
+                            // C 2490: RC_BIT_PRE(isRepG0) only reads; the full op is inside the branch
+                            // (0 = rep0, 1 = rep1/2/3).
                             if (dist == 0)
                             {
                                 // RC_BIT_0 (with norm)
                                 range = RcBit0(_isRepG0, g0Off, range);
-                                // C 2494-2504: probs = isRep0Long[state][posState]; RC_BIT_PRE + RC_BIT_x_BASE.
-                                // PRE only READS ttt/newBound; the BASE macros below recompute both from the same
-                                // untouched range/prob, so each BASE call IS the full single op (no norm).
-                                // (A full RcBit0 here first would double-shrink range and double-update the prob,
-                                // desyncing the decoder's RC stream after every rep0 short/long.)
+                                // C 2494-2504: RC_BIT_PRE only reads, so each BASE call IS the full
+                                // op. An extra RcBit here would desync the decoder.
                                 int rlOff = (int)_state * LZMA_NUM_PB_STATES_MAX + (int)posState;
                                 if (len != 1)
                                 {

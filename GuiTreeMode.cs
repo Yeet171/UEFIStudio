@@ -1,13 +1,6 @@
-// GuiTreeMode.cs — headless probe for the GUI auto-open pipeline (UEFIStudio.exe --guitree <rom>).
-//
+// Headless probe of the GUI auto-open pipeline.
 //   UEFIStudio.exe --guitree <rom>
-//
-// Runs EXACTLY what feeds the editor's left-pane structure tree: FfWalker walk +
-// AutoBind.ScanRom (section candidates -> Setup-GUID pick -> HiiScan parse), plus the
-// same canRom (RomWriter.ReEncodable) wiring TryOpen does. Reports what the editor
-// would show, or the precise reason it would fall back to the hidden FFS-tree window.
-//
-// exit 0 = editor binds (tree populated)   3 = no-bind (tree window instead)   1 = error
+// Reports what the editor's tree would show, or why it cannot bind. Exit: 0 binds, 3 no bind, 1 error.
 using System.Text;
 
 namespace BiosEditor;
@@ -64,11 +57,8 @@ static class GuiTreeMode
     static bool SetupFams(string g) =>
         g.StartsWith("899407D7") || g.StartsWith("FE612B72") || g.StartsWith("B1DA0ADF");
 
-    // No-bind diagnostic: scan EVERY walked section (decoded when available, else the raw
-    // ROM slice), every decoded blob's INNER FV (WalkInnerFv — nested files, their own
-    // sections decoded), embedded volumes, and the whole raw ROM for FormSet packages.
-    // Answers "where is the IFR hiding" (or proves there is no FormSet-rich region at
-    // all) without guessing.
+    // No-bind diagnostic: look for FormSet packages in every section, inner and embedded volume, and
+    // the raw ROM.
     static void DeepScan(byte[] rom, FfWalker w)
     {
         var hits = new List<(int N, string Desc)>();

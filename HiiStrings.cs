@@ -1,20 +1,13 @@
-// Provenance: verbatim port of IFRExtractor-RS 1.6.1 (c) 2018 LongSoft, BSD-2-Clause. See THIRD-PARTY-NOTICES.txt item 4.
-// HII string-package scanning (SIBT) — verbatim port of IFRExtractor-RS 1.6.1:
-//   uefi_parser.rs hii_string_package_candidate / hii_package / hii_string_package /
-//   hii_sibt_blocks + hii_sibt_block + scsu/ucs2 string helpers,
-//   main.rs:43-191 string-pass map building.
-// Semantics that MUST be preserved (quirks included):
-//   * candidate: len = raw & 0x00FFFFFF, STRICT > 0x38; top byte 0x04; le_u32@i+4 == 0x34;
-//     i+len <= end; le_u16@i+len-2 == 0x0000.
-//   * package Data starts at i+4; the string header consumes 48 bytes (hs 4, sio 4,
-//     16x lang words 32, lang count 2, 5-byte language tag, 1 NUL); SIBT data = [i+52, i+len).
-//   * sibt block: type byte, then per-arm length; consumption = 1 + len. Arms 0x11/0x12/0x15
-//     have short-window bugs in the original (font/count bytes not counted in len) -> their
-//     string extraction usually fails and the block contributes nothing.
-//   * 0x13 has NO switch arm in the original -> the block parse FAILS and many1 terminates.
-//   * many1: a string package needs >= 1 successfully parsed sibt block, else i += 1.
-//   * map building: per-block extraction failure skips only that block's insert; the package
-//     is still pushed. Map starts {0:""}, index starts at 1, u16 wrapping.
+// Provenance: verbatim port of IFRExtractor-RS 1.6.1 (c) 2018 LongSoft, BSD-2-Clause. See
+// THIRD-PARTY-NOTICES.txt item 4.
+// HII string-package (SIBT) scanning. Quirks that MUST be kept:
+// * Candidate: 24-bit length > 0x38, type byte 0x04, u32@i+4 == 0x34, fits before end, last u16 == 0.
+// * The string header takes 48 bytes from i+4; SIBT data = [i+52, i+len).
+// * A block consumes 1 + len. Arms 0x11/0x12/0x15 leave their font/count bytes out of len, so their
+// strings usually fail to extract.
+// * 0x13 has no arm in the original, so it ends the block walk.
+// * At least one block must parse. A failed string skips only its own insert.
+// * The map starts as {0:""}, with ids from 1, u16 wrapping.
 namespace BiosEditor;
 
 internal static class HiiStrings
@@ -76,9 +69,8 @@ internal static class HiiStrings
         return true;
     }
 
-    // many_till!(le_u16, verify!(==0)) — 2-byte steps from `start` (slice-relative
-    // alignment, exactly like nom on the sub-slice). Length IN CHARACTERS, excluding
-    // the NUL; caller multiplies by 2. Fails when no 0000 before end.
+    // Length in CHARACTERS up to a 0000 terminator, in 2-byte steps from `start`, excluding the NUL.
+    // Fails if there is none before end.
     public static bool TryUcs2Len(byte[] b, int start, int end, out int chars)
     {
         int q = start;
@@ -187,17 +179,13 @@ internal static class HiiStrings
         return true;
     }
 
-    // Bytes a block actually occupies in the blob, for verbatim re-emission during a
-    // package rewrite. Equals the parse consumption (1 + Len) except for the
-    // short-window arms, whose Len excludes leading body bytes (0x11/0x15: font,
-    // 0x12: count) yet whose true span includes them.
+    // Bytes a block really occupies: 1 + Len, plus the leading bytes that arms 0x11/0x15 (font) and
+    // 0x12 (count) leave out of Len.
     public static int BlockSpan(byte typ, int len) =>
         typ is 0x11 or 0x15 ? 2 + len : typ == 0x12 ? 3 + len : 1 + len;
 
-    // Re-scan a string package's bytes and refresh its parsed state (map, blocks,
-    // per-string locations, parse stop). Used after an in-place rename rewrite so
-    // the record matches what a fresh ScanStrings would produce for this package.
-    // Returns false when the package no longer parses at all (caller keeps the old state).
+    // Refresh a string package after an in-place rename. False when it no longer parses; the caller
+    // keeps the old state.
     public static bool RefreshPackage(byte[] b, int off, int len,
         out string language, out List<SibtBlock> blocks,
         out Dictionary<ushort, string> map, out Dictionary<ushort, StrLoc> locs, out int parseEnd)
@@ -209,10 +197,7 @@ internal static class HiiStrings
         return true;
     }
 
-    // hii_sibt_blocks = many1!(complete!(hii_sibt_block)) — >= 1 block required.
-    // Returns null when zero blocks parsed (package rejected, i += 1).
-    // stop = blob offset where the walk terminated (first byte that failed to parse
-    // as a block, or `end`) — rename rewrites re-emits everything before it.
+    // Parse one or more SIBT blocks; null when none parse. stop = offset where the walk ended.
     public static List<SibtBlock> TrySibtBlocks(byte[] b, int start, int end, out int stop)
     {
         var blocks = new List<SibtBlock>();
@@ -226,9 +211,7 @@ internal static class HiiStrings
         return blocks.Count > 0 ? blocks : null;
     }
 
-    // String extraction helpers. The original works on `block.Data` — the take!(len)
-    // window — so the short-window arms (0x11/0x12/0x15) usually find no terminator.
-    // Strings include no NUL; scsu = from_utf8_lossy, ucs2 = from_utf16_lossy.
+    // ---- string extraction: works inside the block's len window; lossy UTF-8/UTF-16, no NUL ----
 
     // sibt_string_scsu on Data window [dOff, dOff+dLen): NUL must be inside the window.
     public static bool TryExtractScsu(byte[] b, int dOff, int dLen, out string s)
@@ -314,21 +297,15 @@ internal static class HiiStrings
     // strings_scsu_font / strings_ucs2_font: the 0x13 arm exists in main.rs but is
     // UNREACHABLE (0x13 fails at the block switch), so no extractors are needed for it.
 
-    // main.rs:53-176 map building. Returns null when the package is rejected
-    // (string header fail or zero sibt blocks); per-block extraction failures skip
-    // only that block's inserts — the package is still pushed.
+    // Build the id -> string map; null when the package is rejected.
     public static Dictionary<ushort, string>? BuildMap(byte[] b, int off, int len,
         out string language, out List<SibtBlock> blocks)
     {
         return BuildMapEx(b, off, len, out language, out blocks, out _, out _);
     }
 
-    // Location-recording variant used by the rename feature. Same map semantics as
-    // BuildMap, plus: locs[id] = where the string's bytes live (TextOff + allocated
-    // slot length, encoding), blocks[i].Strs = the slot list that fed each block's
-    // inserts (parallel to the map order), and parseEnd = blob offset where the
-    // sibt-block walk stopped (first unparsed byte, or dataEnd) — the rewrite
-    // re-emits [dataOff, parseEnd) and copies the invisible tail [parseEnd, dataEnd).
+    // As above, plus locs[id] (text offset, slot length, encoding), blocks[i].Strs (slots per block)
+    // and parseEnd (where the block walk stopped).
     public static Dictionary<ushort, string>? BuildMapEx(byte[] b, int off, int len,
         out string language, out List<SibtBlock> blocks, out Dictionary<ushort, StrLoc> locs, out int parseEnd)
     {
@@ -354,10 +331,8 @@ internal static class HiiStrings
                     { RecordSlots(map, ref idx, locs, b, sl10, false); blocks[bi] = WithStrs(blk, sl10); }
                     break;
                 case 0x11:
-                    // Short-window arm: the re-scan window [DataOff+1, DataOff+Len) excludes
-                    // the final NUL byte by construction, so extraction fails whenever the
-                    // string ends exactly at the block boundary (the normal case). Enumerated
-                    // anyway — locs stay correct if a string ever ends early.
+                    // Short-window arm: the window excludes the final NUL, so this normally fails; it
+                    // only matters if a string ends early.
                     if (blk.HasData && TryEnumSlotsScsu(b, blk.DataOff + 1, blk.DataOff + blk.DataLen, out var sl11))
                     { RecordSlots(map, ref idx, locs, b, sl11, false); blocks[bi] = WithStrs(blk, sl11); }
                     break;

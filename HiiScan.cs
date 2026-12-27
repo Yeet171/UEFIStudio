@@ -1,15 +1,8 @@
-// Provenance: transcription of IFRExtractor-RS 1.6.1 src/main.rs (c) 2018 LongSoft, BSD-2-Clause. See THIRD-PARTY-NOTICES.txt item 4.
-// HII scanner: two independent passes over the blob, mirroring IFRExtractor-RS 1.6.1
-// (src/main.rs:43-191 string pass, :196-701 form pass) with verbatim i-advance rules.
-//
-// String pass: at each i — string-candidate -> hii_package -> hii_string_package ->
-//   hii_sibt_blocks(many1). Any failure => i += 1. Full success => push package,
-//   i += candidate.len(). Per-block extraction failures skip only that block's
-//   inserts; the package is still pushed.
-// Form pass: at each i — form-candidate -> hii_package -> ifr_operations(if-let-Ok;
-//   0 ops => i += 1). Per op: parse fields (if-let-Ok; failure skips only that
-//   op's ids), then collect ids per the arm table. Tail: sort + dedup; if the id
-//   list is non-empty => push package, i += candidate.len(); else i += 1.
+// Provenance: transcription of IFRExtractor-RS 1.6.1 src/main.rs (c) 2018 LongSoft, BSD-2-Clause. See
+// THIRD-PARTY-NOTICES.txt item 4.
+// Two independent passes over the blob. At each i a package either parses (push it, i += its length)
+// or fails (i += 1). A failed block or op only loses its own strings/ids; a form package needs at
+// least one id.
 using System.Text;
 
 namespace BiosEditor;
@@ -20,9 +13,8 @@ internal sealed class StringPackageRec
     public int Length;
     public string Language = "";
     public Dictionary<ushort, string> Map = new();
-    // Parse state of this package's bytes, kept current for the rename feature.
-    // Refresh re-derives all of it from the (edited) blob; a package whose bytes
-    // no longer parse keeps its previous state.
+    // Parse state, kept current for renames. Refresh keeps the previous state if the edited bytes no
+    // longer parse.
     public List<HiiStrings.SibtBlock> Blocks = new();
     public Dictionary<ushort, StrLoc> Locs = new();
     public int ParseEnd;
@@ -50,11 +42,8 @@ internal sealed class FormPackageRec
 
 internal static class HiiScan
 {
-    // hii_form_package_candidate_helper — NOT the string candidate:
-    //   len_raw = le_u32@i; len = len_raw & 0x00FFFFFF, STRICT > 4;
-    //   (len_raw & 0xFF000000) == 0x02000000;
-    //   le_u8@i+4 == 0x0E (first opcode byte = FormSet);
-    //   i + len <= end; le_u16@i+len-2 == 0x0229 (trailing END op "29 02").
+    // Form candidate: u32@i has type byte 0x02 and 24-bit length > 4, byte i+4 == 0x0E (FormSet), it
+    // fits before end, and the last u16 is 0x0229 (End op).
     public static bool TryFormCandidate(byte[] b, int i, int end, out int len)
     {
         len = 0;
@@ -221,13 +210,9 @@ internal static class HiiScan
         }
     }
 
-    // 0x5F Guid: TIANO (0F0B1735-87A0-4193-B266-538C38AF48CE) edk2 layout
-    //   ext u8 + Data=rest; ext 0x01 Banner => TitleId u16 + LineNumber u16 +
-    //   Alignment u8 (needs 5 bytes of Data) -> push TitleId.
-    // FRAMEWORK (1A5DCA31-11D5-3149-B782-AE6B2B178CD7) edk layout
-    //   ext u8 + QuestionId u16 + Data=rest; ext 0x00 OptionKey => {} (QuestionId
-    //   NOT pushed); ext 0x01 VarEqName => if Data.len()==2 exactly, push
-    //   Data[1]*100 + Data[0] (DECIMAL-100 quirk). Other GUIDs => {}.
+    // 0x5F Guid op. TIANO Banner (ext 0x01, 5+ data bytes): push TitleId. FRAMEWORK VarEqName (ext
+    // 0x01, exactly 2 data bytes): push Data[1]*100 + Data[0], a decimal quirk of the original.
+    // Anything else pushes nothing.
     static void CollectGuidIds(HiiFields f, List<ushort> ids)
     {
         var g = f.GuidOpGuid;
@@ -245,26 +230,12 @@ internal static class HiiScan
     }
 }
 
-// ---------------------------------------------------------------- string rename
-//
-// Renaming a string rewrites its bytes inside the string package. Two modes:
-//   A "slot": the re-encoded string fits the existing slot. Only the slot bytes are
-//     rewritten, space-padded (0x20) so the slot length stays EXACT — every block
-//     consumption re-parses to the same length, so the whole blob layout is bit-stable
-//     outside the string's own bytes.
-//   B "compact": the string must GROW past its slot. The package's whole SIBT region
-//     [Offset+52, Offset+Length) is re-emitted: every parsed block is copied as its
-//     CONSUMPTION slice [Pos, Pos+1+Len) (blocks tile the region by consumption —
-//     ParseEnd-dataOff == sum(1+Len) exactly; short-window arms' true spans would
-//     overlap the tail otherwise), the edited block gets the new slot, and the
-//     invisible tail [ParseEnd, dataEnd) is replaced by zero fill. Tail bytes are by
-//     definition unreachable by the parser, so zeroing them keeps the re-parse
-//     identical (trailing zeros re-parse as inert End blocks) and makes the whole
-//     tail the growth budget: compaction fits iff newSlot-oldSlot <= tail. The
-//     package's declared length is unchanged, so nothing outside the package moves —
-//     form packages, suppressions, fingerprints and the ROM writer's offsets all stay
-//     valid. String ids keep their values (same block order => same sequential idx
-//     assignment).
+// ---- string rename ----
+// Slot mode: the new string fits its slot; pad with spaces so the length stays exact.
+// Compact mode: re-emit the package's SIBT region [Offset+52, Offset+Length), copying every other
+// block as [Pos, Pos+1+Len), and zero-fill the unreachable tail after ParseEnd. It fits when the
+// growth <= that tail.
+// The package length and string ids never change, so nothing outside it moves.
 internal static class StrRename
 {
     public sealed class Plan

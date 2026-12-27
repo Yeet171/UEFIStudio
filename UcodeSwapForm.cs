@@ -1,21 +1,8 @@
-// UcodeSwapForm.cs — "Microcode…" dialog (Ctrl+M) for the HII editor (ROM-opened blobs).
-//
-// The user-facing microcode flow: pick ANOTHER UEFI ROM as the source, and the tool
-// finds the microcode in it and queues the swaps for you (UcodeSwap.Plan):
-//   - Chipset check = CPU sig-FAMILY overlap (>=1 shared (family, model) sig pair):
-//     there is no reliable chipset string inside a ROM image, but the microcode sig
-//     set is the portable in-ROM fingerprint of the chipset/CPU era. Zero overlap
-//     blocks the swap with an explanation; the Force checkbox overrides (--force).
-//   - Per container: the source must COVER the target's sig set (no silent coverage
-//     loss) and be NEWER (rev, then date); byte-identical = already current; target
-//     newer = kept. Unmatched source containers are reported as inject candidates
-//     (v1 swaps, it does not inject).
-//
-// The plan runs on a background thread (both ROMs are scanned). RAW-op results are
-// pre-baked into the plan (offset-neutral); compressed-section ops replay at ROM-save
-// time. Apply hands the SwapResult to HiiEditorForm.ApplyUcodeSwap (wholesale bucket
-// replacement - planning always runs against the pristine ROM, so re-applying from a
-// different source is safe and idempotent).
+// "Microcode…" dialog (Ctrl+M): pick another UEFI ROM as the source and queue its microcode via
+// UcodeSwap.Plan (matching rules are described there; Force = --force).
+// Planning runs on a background thread, always against the pristine ROM, so re-applying from a
+// different source is safe. RAW results are baked into the plan; compressed-section ops replay at
+// ROM-save time. Apply hands the SwapResult to HiiEditorForm.ApplyUcodeSwap.
 using System.Drawing;
 
 namespace BiosEditor;

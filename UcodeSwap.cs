@@ -1,80 +1,25 @@
-// UcodeSwap.cs — microcode swap sourced from ANOTHER UEFI ROM (the user-facing flow:
-// "load another BIOS and it swaps the microcode for you").
-//
-//   UEFIStudio.exe --ucodeswap <romA> --from <romB> [--out=path] [--force]
-//
-// Two-phase API so the CLI and the GUI editor (Microcode… dialog, Ctrl+M) share ONE
-// engine:
-//   Plan(srcRom, romB, force)   -> SwapResult. Scans both ROMs, matches containers,
-//                                   applies the size-inert RAW ops IN PLACE to its own
-//                                   clone (returned as SwapResult.Rom), and records the
-//                                   compressed-section ops as fully-specified SecOps
-//                                   (NOT applied - the GUI replays them at Save ROM
-//                                   time over its edited image; the CLI applies them
-//                                   immediately via ApplySecOps).
-//   ApplySecOps(rom, ops, ...)  -> replays the section ops (fresh decode per section,
-//                                   Rebuild per section, descending offset order). The
-//                                   optional deltaOf callback lets the GUI correct op
-//                                   coordinates for in-session edits inside the bound
-//                                   section (CLI passes null - pristine coordinates).
-//   Verify(res, pristine, final)-> re-scan count + diff-window containment.
-// Plan NEVER mutates its input arrays; the pristine target stays available for the
-// verify diff and for re-planning (wholesale replacement on re-apply is idempotent).
-//
-// Both ROMs go through the same UcodeScan.Scan core. Design rules:
-//
-// Chipset check = CPU sig-FAMILY overlap. There is no reliable chipset identifier inside
-// a ROM image (vendor board strings are a trap - MSI calls a Z890 board "E7E34" and
-// nothing in the image says Z890), but the microcode sig set IS the portable in-ROM
-// fingerprint of the chipset/CPU era. Rule: >=1 shared (family, model) sig pair between
-// A and B -> same era -> allow; zero overlap -> block with an explanation (--force
-// escapes). This is strictly stronger than a chipset-string match because it verifies
-// what microcode actually depends on.
-//
-// Per-container replacement: a B container may replace an A container only if
-// sig-set(B) >= sig-set(A) (no silent loss of coverage; sig-set = primary +0x0C sig +
-// multi-sig table entries). Among covering candidates the highest revision wins
-// (ext: +0x44 sub-header rev, monotonic with date; classic: +0x01). Byte-identical
-// candidates are reported "already current" and skipped. Unmatched B containers are
-// reported as inject candidates (not applied - v1 swaps, it does not inject).
-//
-// Application (atomic - capacity is pre-checked for every host before any write):
-//   - RAW-body hosts (62/63 catalog boards): the chain span is re-emitted in place at
-//     the first container's offset; inter-container gap bytes are preserved verbatim;
-//     a span that SHRINKS is FF-padded back to its old end; a span that GROWS may eat
-//     the run of FF bytes immediately after it (capacity check). File sizes never
-//     change -> zero FV movement.
-//   - RAW hosts, TIER-2a (file growth into FV free space): when the growth exceeds the
-//     in-file FF run but the file is followed by a run of FF free space inside its FV
-//     (the common layout - the microcode file is typically the FV's last file), the file
-//     GROWS into that run: the Le24 Size field @+0x14 is patched and the FFS header
-//     checksum recomputed. FvLen and every other file keep their offsets -> still zero
-//     movement. LARGE_FILE (attr bit0) microcode hosts are rejected (not in catalog).
-//   - COMPRESSED hosts (Gigabyte Z77D3H is the only catalog board): the same span
-//     re-emit happens inside the decoded blob (same blob length, FF-run capacity),
-//     then RomWriter.Rebuild re-encodes the section (gap/grown semantics as for any
-//     payload edit). Sections are rebuilt in DESCENDING offset order so each Rebuild's
-//     target offset is still valid when called (a GROWN only moves bytes after its own
-//     target). Raw splices run first (size-inert).
-//   - Multi-instance boards (Gigabyte dual-FV, Z77 compressed+raw pairs): every host
-//     instance gets the same replacements independently. Host grouping key is
-//     (file.Off, SecOff): raw hits key on their FFS file; section hits key on
-//     (owning file, section) so a multi-section file never mixes blob coordinates.
-//
-// Checksums: every touched FFS header keeps its rules. Size/IntegrityCheck go through the
-// FileIcRule cascade (rule validated against the factory header pre-patch; no rule -> warn
-// + leave). The data checksum (hdr+0x11) is recomputed wherever a file body changed - raw
-// hosts, blob twins (located by backwards GUID+Size search), and the compressed target file
-// (via Rebuild) - when the CHECKSUM attribute is set and the factory value follows a rule
-// (full body, or tail-stripped for rev-1 tail-present files). A factory value no rule
-// reproduces is left alone with a warning, never guessed. Twin rules are validated
-// against the PRISTINE decode at PLAN time - validating against replay-time (edited)
-// bytes would fail rule-match vs the factory stored value and leave the header stale.
-//
-// Verification: the output is re-scanned (container count must be preserved), and the
-// byte-diff ranges vs the pristine target must lie inside the hosts' write windows - span
-// ranges plus the patched file/section header bytes (post-section diff ranges are explained
-// by compressed-section rebuilds).
+// Microcode swap sourced from ANOTHER UEFI ROM.
+// UEFIStudio.exe --ucodeswap <romA> --from <romB> [--out=path] [--force]
+// One engine for the CLI and the GUI (Ctrl+M):
+// - Plan(srcRom, romB, force): scans and matches, applies size-inert RAW ops to its own clone, records
+// compressed-section ops as SecOps. NEVER mutates its inputs.
+// - ApplySecOps: replays the section ops; the GUI does this at Save ROM time and uses deltaOf to
+// correct for in-session edits.
+// - Verify: container count preserved, and every diff lies inside the hosts' write windows.
+// Chipset check = shared (family, model) sig pair: no reliable chipset id exists in a ROM. Zero
+// overlap blocks (--force escapes).
+// Replacement: sig-set(B) must cover sig-set(A), so no coverage is lost; the highest revision wins;
+// identical ones are skipped; unmatched B containers are reported, not injected.
+// Capacity is checked for every host before any write:
+// - RAW hosts: span re-emitted in place, gap bytes verbatim. Shrink pads with FF; growth eats the FF
+// run right after it.
+// - RAW tier-2a: growth beyond that run extends the FILE into the FV free space behind it (Size and
+// header checksum patched). LARGE_FILE hosts are rejected.
+// - COMPRESSED hosts: same re-emit inside the decoded blob, then RomWriter.Rebuild re-encodes the
+// section.
+// Every host instance is handled independently, keyed by (file.Off, SecOff).
+// Checksums: a rule is validated against factory bytes at PLAN time, then recomputed. If no rule fits,
+// warn and leave the value alone, never guess.
 namespace BiosEditor;
 
 static class UcodeSwap
@@ -108,11 +53,8 @@ static class UcodeSwap
 
     static long RankOf(UcodeScan.Hit h) => h.Format == "ext" ? h.ExtRev : h.Rev;
 
-    // Freshness key: revision first (monotonic with date on ext containers), then the
-    // date as the tie-break. The ext date field is BCD [yy_lo][yy_hi][dd][mm], so a raw
-    // u32 compare is MONTH-dominated and not monotonic with time - decode to a
-    // year*10000+month*100+day ordinal instead. Comparing across formats is ill-defined
-    // but harmless: ext ranks (u32 rev) dwarf classic ranks (u8 rev), ext always wins.
+    // Freshness key: revision, then date. The ext date is BCD [yy_lo][yy_hi][dd][mm], so decode it to
+    // a year*10000+month*100+day ordinal; a raw compare is month-dominated.
     static (long Rev, long Date) FreshOf(UcodeScan.Hit h)
     {
         if (h.Format != "ext") return (h.Rev, h.Date);
@@ -162,20 +104,16 @@ static class UcodeSwap
         public int OldSpan => SpanEnd - SpanStart;
     }
 
-    // Fatal, user-explainable plan failure (0 containers, chipset mismatch, capacity
-    // gates): the CLI prints Message verbatim to stderr and exits 3. Lines carries the
-    // report accumulated BEFORE the throw so the CLI stdout keeps its exact partial
-    // order (the old monolith printed those lines as it went; a throwing Plan would
-    // otherwise drop them).
+    // Fatal, user-explainable plan failure: the CLI prints Message to stderr and exits 3. Lines
+    // carries the report accumulated BEFORE the throw.
     sealed class SwapError : Exception
     {
         public List<string> Lines = new();
         public SwapError(string m, List<string>? lines = null) : base(m) { Lines = lines ?? new(); }
     }
 
-    // One unapplied compressed-section replacement (Plan output; ApplySecOps input).
-    // Coordinates are PRISTINE blob coordinates of the section decode; the GUI replay
-    // shifts them by deltaOf(op) for in-session edits before the span.
+    // One unapplied compressed-section replacement, in PRISTINE blob coordinates; the GUI replay
+    // shifts them by deltaOf(op).
     public sealed class SecOp
     {
         public int SecOff;
@@ -207,9 +145,7 @@ static class UcodeSwap
         public List<int> CompOffs = new();             // verify: compressed section offsets
     }
 
-    // ============================================================================
-    // Phase 1: scan + match + raw apply + sec-op capture. Input arrays untouched.
-    // ============================================================================
+    // ---- Phase 1: scan + match + raw apply + sec-op capture. Input arrays untouched. ----
     public static SwapResult Plan(byte[] srcRom, byte[] romB, bool force)
     {
         var res = new SwapResult();
@@ -362,12 +298,9 @@ static class UcodeSwap
 
             if (repl.Count > 0)
             {
-                // build the new span: replacement bytes at container slots, inter-container
-                // gap bytes verbatim. TWO coordinates: gap/tail reads index spanOld in OLD
-                // coordinates (oldPos advances by each container's OLD length); the MemoryStream
-                // position is implicitly NEW. A single shared cursor let growth drift the read
-                // offset into spanOld's wrong bytes (or skip gaps entirely once a replacement
-                // grew past one), silently corrupting gap content.
+                // Build the new span: replacements at container slots, gap bytes verbatim. TWO
+                // coordinates: spanOld is read at oldPos (advances by OLD lengths), the MemoryStream
+                // position is NEW. Sharing one cursor corrupts gap bytes.
                 byte[] spanOld = new byte[hp.OldSpan];
                 Array.Copy(spaceBuf, hp.SpanStart, spanOld, 0, hp.OldSpan);
                 using var ms = new MemoryStream();
@@ -385,8 +318,7 @@ static class UcodeSwap
                 hp.Grown = hp.NewSpan.Length - hp.OldSpan;
                 if (hp.Grown > ffRun)
                 {
-                    // Tier-2a (raw hosts): grow the FILE into the FF free space that
-                    // follows it inside its FV. The run is capped at the FV's Vend so a
+                    // Tier-2a: grow the FILE into the FF free space after it, capped at Vend so a
                     // following _FVH header is never eaten.
                     int need = hp.Grown - ffRun;
                     if (compressed)
@@ -428,9 +360,8 @@ static class UcodeSwap
                 L.Add($"      span 0x{hp.SpanStart:X}..0x{hp.SpanEnd:X} ({hp.OldSpan:N0} B) -> {hp.NewSpan.Length:N0} B ({hp.Grown:+#,0;-#,0;0}), {cap}");
             }
         }
-        // Inject candidates: source containers whose CONTENT was not consumed by any
-        // decision. Multi-instance sources (Gigabyte dual-FV) ship byte-identical twins;
-        // a twin of a matched/kept container is not an inject candidate.
+        // Inject candidates: source containers whose CONTENT no decision consumed, so byte-identical
+        // twins of a matched one do not count.
         static (uint, string, int, uint, uint) ContentKey(UcodeScan.Hit h) =>
             (h.Sig, string.Join(",", h.Sigs), h.Total, h.ExtRev, h.ExtDate);
         var consumedKeys = new HashSet<(uint, string, int, uint, uint)>(matchedB.Select(ContentKey));
@@ -456,9 +387,8 @@ static class UcodeSwap
         foreach (var hp in plans.Where(p => p.NewSpan.Length > 0 && p.Kind == "raw"))
         {
             int fOff = hp.File.Off;
-            // Validate the header IC rule and the data-checksum rule against the FACTORY
-            // bytes BEFORE the span write / Size patch stales them (FileIcRule /
-            // DataCksumRule philosophy: a factory value no rule reproduces is left alone).
+            // Validate the header IC and data-checksum rules against FACTORY bytes BEFORE the span
+            // write / Size patch stales them.
             byte[] fhdr = new byte[hp.File.HdrSize];
             Array.Copy(rom, fOff, fhdr, 0, hp.File.HdrSize);
             int icRule = RomWriter.FileIcRule(fhdr, hp.File.HdrSize);
@@ -470,10 +400,8 @@ static class UcodeSwap
                 for (int k = 0; k < -hp.Grown; k++) rom[hp.SpanStart + hp.NewSpan.Length + k] = 0xFF;
             if (hp.GrowDelta > 0)
             {
-                // Tier-2a: patch the FFS header - Le24 Size @+0x14 (HdrSize is 24 here:
-                // the LARGE_FILE gate above rejects attr bit0) + header checksum under
-                // the factory-validated rule (the old hardcoded exclude-+0x10-only rule
-                // matched no known factory variant).
+                // Tier-2a: patch Le24 Size @+0x14 (LARGE_FILE was rejected above) and the header
+                // checksum under the validated rule.
                 uint newSize = hp.File.Size + (uint)hp.GrowDelta;
                 rom[fOff + 0x14] = (byte)(newSize & 0xFF);
                 rom[fOff + 0x15] = (byte)((newSize >> 8) & 0xFF);
@@ -501,9 +429,8 @@ static class UcodeSwap
         }
 
         // ---- compressed hosts: capture SecOps (NOT applied here) ----
-        // Twin identity + data-checksum rule are validated against the PRISTINE decode
-        // (sec.Decoded) - at GUI replay time the bytes may already carry edits, and a
-        // rule re-validated against edited bytes would fail vs the factory stored value.
+        // Validate twin identity and checksum rule against the PRISTINE decode: replay-time bytes may
+        // already carry edits.
         var compPlans = plans.Where(p => p.NewSpan.Length > 0 && p.Kind == "compressed")
             .OrderByDescending(p => p.Sec!.Off)
             .ToList();
@@ -519,12 +446,9 @@ static class UcodeSwap
                 Grown = hp.Grown,
                 Desc = $"{hp.Conts.Count} container(s) @ 0x{hp.SpanStart:X8}..0x{hp.SpanEnd:X8}",
             };
-            // Locate the blob-side owner of the span (an inner FFS file - NOT hp.File,
-            // which is the compressed container's file in ROM coords). The owner's data
-            // checksum goes stale with the span re-emit: validate the factory rule
-            // against pristine bytes NOW. Rebuild's own inner pass leaves the twin alone
-            // (called with no splice events, so its delta-driven loops skip it) and its
-            // target-file path fixes the COMPRESSED file's own header.
+            // Blob-side owner of the span (an inner FFS file, NOT hp.File, which is in ROM coords).
+            // Validate its data-checksum rule now; Rebuild gets no splice events for it, so it will
+            // not fix this checksum.
             var twin = FindOwningFile(pristine, hp.SpanStart, hp.SpanEnd);
             if (twin == null)
                 op.TwinWarn = $"WARNING: no inner file owns host span 0x{hp.SpanStart:X8}..0x{hp.SpanEnd:X8} in blob - data checksum skipped";
@@ -571,14 +495,9 @@ static class UcodeSwap
         return res;
     }
 
-    // ============================================================================
-    // Phase 2: replay the compressed-section ops over a (possibly edited) image.
-    // Sections are rebuilt in DESCENDING offset order so each Rebuild's target
-    // offset is still valid when called (a GROWN only moves bytes after its own
-    // target). deltaOf returns the byte delta, introduced by in-session edits
-    // BEFORE the op's span, that shifts pristine blob coordinates (GUI: edits +
-    // splices inside the bound section; CLI: null = pristine coordinates).
-    // ============================================================================
+    // ---- Phase 2: replay the section ops over a (possibly edited) image ----
+    // DESCENDING offset order keeps each Rebuild's target offset valid. deltaOf returns the byte shift
+    // from in-session edits BEFORE the op's span (null = pristine coordinates).
     public static byte[] ApplySecOps(byte[] rom, List<SecOp> ops, Func<SecOp, int>? deltaOf, List<string>? log)
     {
         void Emit(string s) => log?.Add(s);
@@ -653,9 +572,7 @@ static class UcodeSwap
             (res.CompOffs.Count > 0 ? $" (compressed section(s) at {string.Join(", ", res.CompOffs.Select(c => $"0x{c:X8}"))} explain post-section shifts)" : ""));
     }
 
-    // ============================================================================
-    // CLI shell: --ucodeswap <romA> --from <romB> [--out=path] [--force]
-    // ============================================================================
+    // ---- CLI: --ucodeswap <romA> --from <romB> [--out=path] [--force] ----
     public static int Run(string[] args)
     {
         try
@@ -713,10 +630,8 @@ static class UcodeSwap
         }
         catch (SwapError se)
         {
-            // Keep the CLI's exact partial stdout order: report lines accumulated
-            // before the failure still print, then the error goes to stderr. Multi-line
-            // messages print line-by-line so redirected stderr keeps \r\n endings
-            // (an embedded \n in a single WriteLine would NOT be translated).
+            // Print the report lines accumulated before the failure, then the error to stderr line by
+            // line so redirected stderr keeps CRLF endings.
             foreach (var l in se.Lines) Console.WriteLine(l);
             foreach (var l in se.Message.Split('\n')) Console.Error.WriteLine(l.TrimEnd('\r'));
             return 3;
@@ -734,10 +649,8 @@ static class UcodeSwap
         return Path.Combine(Path.GetDirectoryName(romA) ?? ".", stem + ".ucodeswap.ROM");
     }
 
-    // The inner-FV file whose body contains the span, in blob coordinates (walked, not
-    // guessed: hp.File is the compressed container's file in ROM coords - the blob-side
-    // owner is a DIFFERENT FFS file inside the decoded section). Null when the blob has
-    // no walkable inner FV or the span sits outside every walked file.
+    // The inner-FV file whose body contains the span, in blob coordinates (NOT hp.File, which is in
+    // ROM coords). Null when the blob has no walkable inner FV or no file contains the span.
     static FfFile? FindOwningFile(byte[] data, int spanStart, int spanEnd)
     {
         var (ivol, _) = FfWalker.WalkInnerFv(data);

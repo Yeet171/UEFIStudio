@@ -1,12 +1,6 @@
-// ColorRecolorPanel.cs — "Recolor" module of the BIOS Customization hub.
-// (The "Colors" module proper is ThemeColorPanel — whole-theme color remap;
-// this panel is the per-image HSV shift tool.)
-//
-// HSV recolor of any image slot: decode the slot's pristine image, shift
-// H/S/V (optional gray protection), re-encode, then hand the bytes to the SAME
-// pinned-length surgery as image swaps (ImageSwap.Swap: pad smaller / quality-
-// sweep larger to the exact factory stream length). Nothing moves in the ROM
-// image; the result is registered as a RomWriter.BlobPatch like swaps are.
+using System.Buffers.Binary;
+// "Recolor" module of the BIOS Customization hub: HSV shift of one image slot, re-encoded in the slot's
+// format and queued through the hub's ImageQueue.
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -16,38 +10,18 @@ namespace BiosEditor;
 sealed class ColorRecolorPanel : UserControl
 {
     readonly List<ImageSwap.Slot> _slots;
-    readonly Dictionary<int, RomWriter.BlobPatch> _recolors = new();
+    readonly ImageQueue _queue;                        // shared with the Images tab
 
-    public event Action? PatchesChanged;
-    // Target-section recolors only — off-target (ROM-wide mode) patches carry
-    // blob offsets in the OWNING section's own blob; SnapshotSectionPatches
-    // groups those by owner section instead.
-    public List<RomWriter.BlobPatch> SnapshotPatches() =>
-        _recolors.Where(kv => _slots[kv.Key].OwnSec < 0)
-                 .Select(kv => kv.Value).OrderBy(p => p.Off).ToList();
-
-    /// Off-target recolors keyed by owner-section offset (ROM-wide mode).
-    public Dictionary<int, List<RomWriter.BlobPatch>> SnapshotSectionPatches()
-    {
-        var d = new Dictionary<int, List<RomWriter.BlobPatch>>();
-        foreach (var kv in _recolors)
-        {
-            int own = _slots[kv.Key].OwnSec;
-            if (own < 0) continue;
-            if (!d.TryGetValue(own, out var list)) d[own] = list = new List<RomWriter.BlobPatch>();
-            list.Add(kv.Value);
-        }
-        foreach (var list in d.Values) list.Sort((a, b) => a.Off.CompareTo(b.Off));
-        return d;
-    }
-
-    // Per-slot decode cache (source bitmap for the sliders)
+    // The picture the sliders work on: the slot's current image, or the one its queued recolor
+    // started from.
     sealed class Src
     {
-        public Bitmap? Bmp;
         public ImageSwap.Slot Slot = null!;
+        public byte[] Data = Array.Empty<byte>();
+        public Bitmap? Shown;                          // on screen, UI thread only
+        public Bitmap? Bmp;                            // read by the background work, under lock
     }
-    readonly Dictionary<int, Src> _srcs = new();
+    Src? _src;
 
     // UI
     readonly Ui.PaneHeader _hdr = new();
@@ -63,23 +37,25 @@ sealed class ColorRecolorPanel : UserControl
     readonly Button _bSave = new(), _bClose = new();
     readonly Action _saveRom;
     readonly Action _closeHub;
-    bool _busy;
     int _dirtyGen;                        // slider-drag debounce
     int _pvGen;                           // stale async-preview discard counter
     System.Windows.Forms.Timer? _pvTimer;
 
-    public ColorRecolorPanel(List<ImageSwap.Slot> slots, Action saveRom, Action closeHub)
+    public ColorRecolorPanel(List<ImageSwap.Slot> slots, ImageQueue queue, Action saveRom, Action closeHub)
     {
         _slots = slots;
+        _queue = queue;
         _saveRom = saveRom;
         _closeHub = closeHub;
         Dock = DockStyle.Fill;
         BackColor = Ui.Panel;
         BuildUi();
-        FillGrid();
+        ImageQueue.FillGrid(_grid, _slots, withStream: false);
         _hdr.Status = $"{slots.Count:N0} image slot(s)";
         SetStatus("Pick a slot, move the sliders for a live preview, then Apply Recolor — the ROM write happens on Save (Ctrl+R in the editor).");
         if (_grid.Rows.Count > 0) { _grid.ClearSelection(); _grid.Rows[0].Selected = true; }
+        _queue.SlotChanged += SlotChanged;
+        _queue.Changed += QueueChanged;
     }
 
     // ================= UI =================
@@ -93,12 +69,7 @@ sealed class ColorRecolorPanel : UserControl
         hdrWrap.Controls.Add(_hdr);
         Controls.Add(hdrWrap);
 
-        // ---- module action bar (matches the Images module: full-width strip
-        // under both panes, recolor actions grouped left, Save ROM…/Close
-        // pinned right — they used to live in the hub's nav column, which the
-        // 12-20 rework removed). Added BEFORE the StatusStrip so the strip
-        // keeps the outermost bottom edge (same-edge docks lay out in reverse
-        // add order).
+        // ---- action bar (added before the StatusStrip so the strip keeps the bottom edge) ----
         var bar = new Panel { Dock = DockStyle.Bottom, Height = 52, BackColor = Ui.Bar };
         var barLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Ui.Hair };
         bar.Controls.Add(barLine);
@@ -123,6 +94,7 @@ sealed class ColorRecolorPanel : UserControl
 
         var status = new StatusStrip { Dock = DockStyle.Bottom, BackColor = Ui.Bar, SizingGrip = false };
         _status.Spring = true;
+        _status.TextAlign = ContentAlignment.MiddleLeft;   // a long line loses its end, not both ends
         status.Items.Add(_status);
         Ui.DarkBar(status);
         Controls.Add(status);
@@ -156,7 +128,7 @@ sealed class ColorRecolorPanel : UserControl
         ff.Anchor = AnchorStyles.Top | AnchorStyles.Left;
         var hint = new Label
         {
-            Text = "— kind / size / blob offset",
+            Text = "— kind / size / offset",
             AutoSize = true,
             ForeColor = Ui.Dim,
             Font = Ui.UIFont,
@@ -171,16 +143,6 @@ sealed class ColorRecolorPanel : UserControl
         _grid.Dock = DockStyle.Fill;
         _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         _grid.MultiSelect = false;
-        _grid.Columns.Add(Ui.GridCol("#", 56));
-        _grid.Columns.Add(Ui.GridCol("blob off", 104));
-        _grid.Columns.Add(Ui.GridCol("kind", 64));
-        _grid.Columns.Add(Ui.GridCol("dims", 100));
-        _grid.Columns.Add(Ui.GridCol("budget", 92));
-        _grid.Columns.Add(Ui.GridCol("model", 84));
-        var cStatus = Ui.GridCol("status", 180);
-        cStatus.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-        cStatus.FillWeight = 100;
-        _grid.Columns.Add(cStatus);
         _grid.SelectionChanged += (_, _) => ShowSlot();
 
         // Right: previews (stretch) + sliders — actions live in the bottom bar
@@ -188,7 +150,7 @@ sealed class ColorRecolorPanel : UserControl
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 6,
+            RowCount = 7,
             BackColor = Ui.Panel,
             Padding = new Padding(10, 8, 10, 8),
         };
@@ -198,7 +160,8 @@ sealed class ColorRecolorPanel : UserControl
         tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));   // original info
         tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));   // RECOLORED header
         tlp.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));   // recolored preview
-        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 150f));  // sliders
+        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));   // recolored info
+        tlp.RowStyles.Add(new RowStyle(SizeType.Absolute, 138f));  // sliders
         split.Panel2.Controls.Add(tlp);
 
         var hdrO = new Ui.PaneHeader { Title = "ORIGINAL", Accent = Ui.NodeBlue, Dock = DockStyle.Fill };
@@ -226,7 +189,7 @@ sealed class ColorRecolorPanel : UserControl
         tlp.Controls.Add(_infoOrig, 0, 2);
         tlp.Controls.Add(_infoNew, 0, 5);
 
-        // Sliders (row 5): hue / saturation / brightness + gray protection
+        // Sliders (row 6): hue / saturation / brightness + gray protection
         var sliders = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -251,7 +214,7 @@ sealed class ColorRecolorPanel : UserControl
         _chkGray.CheckedChanged += (_, _) => MarkDirty();
         sliders.Controls.Add(_chkGray, 1, 3);
         sliders.SetColumnSpan(_chkGray, 2);
-        tlp.Controls.Add(sliders, 0, 5);
+        tlp.Controls.Add(sliders, 0, 6);
 
         void Mk(string text, Button b, Action a, bool primary, int w)
         {
@@ -303,42 +266,11 @@ sealed class ColorRecolorPanel : UserControl
 
     // ================= grid =================
 
-    void FillGrid()
-    {
-        _grid.Rows.Clear();
-        foreach (var s in _slots)
-        {
-            int r = _grid.Rows.Add(
-                s.Idx.ToString(),
-                $"0x{s.BlobOff:X8}",
-                s.KindName,
-                $"{s.Width}x{s.Height}",
-                s.Budget.ToString("N0"),
-                s.ModelName,
-                "");
-            _grid.Rows[r].Tag = s;
-            _grid.Rows[r].Cells[6].Style.ForeColor = Ui.Dim;
-        }
-    }
-
-    void ApplyFilter()
-    {
-        string f = _filter.Text.Trim();
-        foreach (DataGridViewRow row in _grid.Rows)
-        {
-            if (f.Length == 0) { row.Visible = true; continue; }
-            var s = (ImageSwap.Slot)row.Tag!;
-            bool hit = row.Cells[2].Value?.ToString()!.Contains(f, StringComparison.OrdinalIgnoreCase) == true
-                || row.Cells[3].Value?.ToString()!.Contains(f, StringComparison.OrdinalIgnoreCase) == true
-                || row.Cells[1].Value?.ToString()!.Contains(f, StringComparison.OrdinalIgnoreCase) == true
-                || s.Desc.Contains(f, StringComparison.OrdinalIgnoreCase);
-            row.Visible = hit;
-        }
-    }
+    void ApplyFilter() => ImageQueue.Filter(_grid, _filter.Text);
 
     ImageSwap.Slot? SelSlot()
     {
-        if (_grid.SelectedRows.Count > 0)
+        if (_grid.SelectedRows.Count > 0 && _grid.SelectedRows[0].Visible)
             return _grid.SelectedRows[0].Tag as ImageSwap.Slot;
         if (_grid.Rows.Count > 0)
         {
@@ -360,10 +292,8 @@ sealed class ColorRecolorPanel : UserControl
                 r.Selected = true;
                 if (r.Index >= 0)
                 {
-                    // SlotPicked fires from the Images tab while this panel can be on a
-                    // hidden tab - a never-shown grid has no display area and the setter
-                    // throws InvalidOperationException("No room is available to display
-                    // rows"). ShowModule() re-runs SlotTo once the tab is visible.
+                    // The setter throws while the grid is on a never-shown tab; ShowModule() runs
+                    // SlotTo again once it is visible.
                     try { _grid.FirstDisplayedScrollingRowIndex = r.Index; }
                     catch (InvalidOperationException) { }
                 }
@@ -376,52 +306,68 @@ sealed class ColorRecolorPanel : UserControl
 
     Src GetSrc(ImageSwap.Slot s)
     {
-        if (_srcs.TryGetValue(s.Idx, out var c) && ReferenceEquals(c.Slot, s)) return c;
-        c?.Bmp?.Dispose();
-        Bitmap? bmp = null;
+        if (_src != null && ReferenceEquals(_src.Slot, s)) return _src;
+        DropSrc();
+        _src = new Src { Slot = s };
         try
         {
-            byte[] img = s.ImageBytes();
-            using var ms = new MemoryStream(img);
-            using var tmp = Image.FromStream(ms);
-            bmp = new Bitmap(tmp.Width, tmp.Height, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(bmp)) g.DrawImage(tmp, new Rectangle(0, 0, tmp.Width, tmp.Height));
+            _src.Data = _queue.For(s) is { Recolor: true, Base: { } start } ? start : s.ImageBytes();
+            using var ms = new MemoryStream(_src.Data);
+            using var tmp = new Bitmap(ms);
+            var bmp = Recolor(tmp, 0, 0, 0, false);     // exact copy: drawing would round see-through pixels
+            _src.Shown = new Bitmap(bmp);
+            _src.Bmp = bmp;
         }
-        catch { bmp?.Dispose(); bmp = null; }
-        var nsrc = new Src { Bmp = bmp, Slot = s };
-        _srcs[s.Idx] = nsrc;
-        return nsrc;
+        catch { /* not decodable: Bmp stays null */ }
+        return _src;
+    }
+
+    void DropSrc()
+    {
+        if (_src == null) return;
+        _pvOrig.Image = null;
+        _src.Shown?.Dispose();      // Bmp may still be in use by a background preview
+        _src = null;
+    }
+
+    void SlotChanged(ImageSwap.Slot s)
+    {
+        if (_src != null && ReferenceEquals(_src.Slot, s)) DropSrc();
+    }
+
+    void QueueChanged()
+    {
+        if (IsDisposed) return;
+        _queue.RefreshStatus(_grid);
+        SetBusy(_queue.Busy);
+        if (_queue.Busy) return;
+        if (_src is { Bmp: null }) DropSrc();   // may have been read in the middle of a swap
+        if (_src == null) ShowSlot();
     }
 
     void ShowSlot()
     {
         var s = SelSlot();
-        if (s == null) return;
-        _infoOrig.Text = s.Model switch
+        if (s == null)
         {
-            ImageSwap.SlotModel.StoreRecord =>
-                $"{s.KindName} {s.Width}x{s.Height} — packed-store record id {s.ImgId} @0x{s.RecOff:X}: image {s.PngSize:N0} B pinned, stream {s.StreamLen:N0} B (recolor re-encodes the whole store)",
-            ImageSwap.SlotModel.ContainerItem =>
-                $"{s.KindName} {s.Width}x{s.Height} — container item @0x{s.ItemOff:X}: data {s.ImgLen:N0} B pinned (item header verbatim)",
-            ImageSwap.SlotModel.GalleryRec =>
-                $"{s.KindName} {s.Width}x{s.Height} — gallery record @0x{s.BlobOff:X8}: image {s.ImgLen:N0} B pinned (hdr {s.HdrSize} B verbatim)",
-            _ =>
-                $"{s.KindName} {s.Width}x{s.Height} — content {s.ContentLen:N0} B, stream {s.StreamLen:N0} B, budget {s.Budget:N0} B",
-        };
+            _pvGen++;
+            _pvOrig.Image = _pvNew.Image = null;
+            _infoOrig.Text = _infoNew.Text = "";
+            return;
+        }
+        _pvGen++;                               // a preview of the previous slot is stale now
+        _infoOrig.Text = ImageQueue.Describe(s);
 
         var src = GetSrc(s);
-        _pvOrig.Image = src.Bmp; // shared; disposed only when this slot is re-decoded
+        _pvOrig.Image = src.Shown;
         if (src.Bmp == null)
         {
             _pvNew.Image = null;
-            _infoNew.Text = "this slot's image cannot be decoded (GDI+) — recolor needs a JPEG/PNG slot";
+            _infoNew.Text = "this slot's image cannot be decoded, so it cannot be recolored";
             _infoNew.ForeColor = Ui.Dim;
             return;
         }
-        if (_recolors.TryGetValue(s.Idx, out _))
-            SetStatus($"slot {s.Idx} already has a queued recolor — Apply replaces it, Clear removes it");
         MarkDirty();
-        RefreshStatusColumn();
     }
 
     static string FmtSigned(int v) => (v >= 0 ? "+" : "") + v;
@@ -457,19 +403,27 @@ sealed class ColorRecolorPanel : UserControl
         int hue = _tHue.Value, sat = _tSat.Value, val = _tVal.Value;
         bool prot = _chkGray.Checked;
         var srcBmp = src.Bmp;
+        var data = src.Data;
         int gen = ++_pvGen;
         _infoNew.ForeColor = Ui.Dim;
         try
         {
             var (outBmp, txt) = await Task.Run(() =>
             {
-                var b = Recolor(srcBmp, hue, sat, val, prot);
-                return (Bmp: b, Txt: DescribePlan(s, b));
+                Bitmap b;
+                lock (srcBmp) b = Recolor(srcBmp, hue, sat, val, prot);
+                bool moved = hue != 0 || sat != 0 || val != 0, same;
+                lock (srcBmp) same = SamePixels(srcBmp, b);
+                if (same) return (Bmp: b, Txt: moved && prot ? "no change: only grays, which are protected" : "no change");
+                var (enc, note) = RecolorPalette(data, hue, sat, val, prot) is { } pal ? (pal, "") : EncodeFor(s, b);
+                var kind = ImageSwap.DetectKind(enc, 0);
+                return (Bmp: b, Txt: note.Length > 0 ? $"{kind} {enc.Length:N0} B | {note}"
+                    : $"{kind} {enc.Length:N0} B | {ImageQueue.Plan(s, kind, enc.Length)}");
             });
             if (gen != _pvGen || IsDisposed) { outBmp.Dispose(); return; }
             var old = _pvNew.Image;
             _pvNew.Image = outBmp;
-            if (old != null && old != _pvOrig.Image) old.Dispose();
+            old?.Dispose();
             _infoNew.Text = txt;
             _infoNew.ForeColor = Ui.Muted;
         }
@@ -483,35 +437,96 @@ sealed class ColorRecolorPanel : UserControl
         }
     }
 
-    string DescribePlan(ImageSwap.Slot s, Bitmap outBmp)
+    // The recolored picture in the slot's own format where that fits. A PNG with transparency that is
+    // still too big gets its colors rounded, since JPEG would turn the transparent parts black; JPEG
+    // is the last resort. Note tells the user about any such loss.
+    static (byte[] Data, string Note) EncodeFor(ImageSwap.Slot s, Bitmap bmp)
     {
-        int budget = s.Budget;
-        string enc;
-        byte[] bytes;
-        if (s.Kind == ImageSwap.ImgKind.Png)
+        byte[]? own = s.Kind switch
         {
-            bytes = EncodePng(outBmp);
-            if (bytes.Length <= budget) enc = $"PNG {bytes.Length:N0} B";
-            else { bytes = EncodeJpeg(outBmp, 92); enc = $"PNG over budget -> JPEG q92 {bytes.Length:N0} B"; }
-        }
-        else
+            ImageSwap.ImgKind.Png or ImageSwap.ImgKind.Dib => EncodePng(bmp),
+            ImageSwap.ImgKind.Bmp => ImageSwap.EncodeBmp(bmp, s.BmpBits),
+            _ => null,
+        };
+        string lost = "";
+        if (s.Kind == ImageSwap.ImgKind.Png && own!.Length > s.Budget)
         {
-            bytes = EncodeJpeg(outBmp, 92);
-            enc = $"JPEG q92 {bytes.Length:N0} B";
-        }
-        string fit = bytes.Length <= budget
-            ? s.Model switch
+            byte[] tight = EncodePngTight(bmp, 8, out bool alpha);
+            if (tight.Length < own.Length) own = tight;
+            if (own.Length > s.Budget && alpha && !ImageSwap.ConvertsToSlotFormat(s, ImageSwap.ImgKind.Jpeg))
             {
-                ImageSwap.SlotModel.StoreRecord => $"fits — pad {budget - bytes.Length:N0} B, whole-store re-encode toward stream {s.StreamLen:N0} (FF-gapped if short)",
-                ImageSwap.SlotModel.ContainerItem => $"fits — pad {budget - bytes.Length:N0} B, data pinned to {budget:N0} B (item header verbatim)",
-                ImageSwap.SlotModel.GalleryRec => $"fits — pad {budget - bytes.Length:N0} B, image pinned to {budget:N0} B (record header verbatim)",
-                _ => $"fits — pad {budget - bytes.Length:N0} B, tuned to stream {s.StreamLen:N0} exactly",
+                for (int bits = 7; bits >= 4; bits--)
+                {
+                    byte[] less = EncodePngTight(bmp, bits, out _);
+                    if (less.Length <= s.Budget) return (less, $"colors rounded to {bits} bits to fit");
+                }
+                lost = "no PNG fits: becomes a JPEG, transparent parts turn black";
             }
-            : $"OVERSIZE by {bytes.Length - budget:N0} B — JPEG quality sweep (lossy) to shrink into the budget";
-        return $"{enc} | {fit}";
+        }
+        bool keep = own != null && (own.Length <= s.Budget || s.Kind == ImageSwap.ImgKind.Dib
+            || ImageSwap.ConvertsToSlotFormat(s, ImageSwap.ImgKind.Jpeg));
+        return keep ? (own!, "") : (EncodeJpeg(bmp, 92), lost);
     }
 
     // ================= HSV math =================
+
+    static int ShiftColor(int p, float hs, float ss, float vs, bool protectGrays)
+    {
+        RgbToHsv((p >>> 16) & 0xFF, (p >>> 8) & 0xFF, p & 0xFF, out float hh, out float sat, out float val);
+        if (protectGrays && sat < 0.30f) return p;   // grays stay untouched
+        hh = (hh + hs % 1f + 1f) % 1f;
+        sat = Clamp01(sat + ss);
+        val = Clamp01(val + vs);
+        HsvToRgb(hh, sat, val, out int r2, out int g2, out int b2);
+        return (p & unchecked((int)0xFF000000)) | (r2 << 16) | (g2 << 8) | b2;
+    }
+
+    // A palette image (BMP up to 8 bpp, indexed PNG) is recolored in its color table alone: format
+    // and size stay exactly as they were. Null when the image has no palette.
+    internal static byte[]? RecolorPalette(byte[] img, int hueShift, int satShift, int valShift, bool protectGrays)
+    {
+        float hs = hueShift / 360f, ss = satShift / 100f, vs = valShift / 100f;
+        var kind = ImageSwap.DetectKind(img, 0);
+        if (kind == ImageSwap.ImgKind.Bmp && img.Length > 54)
+        {
+            int bits = BitConverter.ToUInt16(img, 28);
+            long at = 14L + BitConverter.ToUInt32(img, 14), pixels = BitConverter.ToUInt32(img, 10);
+            if (bits is not (1 or 4 or 8) || at < 54 || pixels > img.Length) return null;
+            uint used = BitConverter.ToUInt32(img, 46);
+            long n = used is 0 or > 256 ? 1L << bits : used;
+            n = Math.Min(n, (pixels - at) / 4);
+            if (n <= 0) return null;
+            var res = (byte[])img.Clone();
+            for (int o = (int)at; n > 0; n--, o += 4)
+            {
+                int c = ShiftColor(res[o + 2] << 16 | res[o + 1] << 8 | res[o], hs, ss, vs, protectGrays);
+                (res[o + 2], res[o + 1], res[o]) = ((byte)(c >> 16), (byte)(c >> 8), (byte)c);
+            }
+            return res;
+        }
+        if (kind == ImageSwap.ImgKind.Png && img.Length > 33 && img[25] == 3)
+        {
+            for (long o = 8; o + 12 <= img.Length;)
+            {
+                long len = BinaryPrimitives.ReadUInt32BigEndian(img.AsSpan((int)o));
+                if (o + 12 + len > img.Length) return null;
+                if (img.AsSpan((int)o + 4, 4).SequenceEqual("PLTE"u8))
+                {
+                    var res = (byte[])img.Clone();
+                    int d = (int)o + 8;
+                    for (int i = d; i + 3 <= d + len; i += 3)
+                    {
+                        int c = ShiftColor(res[i] << 16 | res[i + 1] << 8 | res[i + 2], hs, ss, vs, protectGrays);
+                        (res[i], res[i + 1], res[i + 2]) = ((byte)(c >> 16), (byte)(c >> 8), (byte)c);
+                    }
+                    BinaryPrimitives.WriteUInt32BigEndian(res.AsSpan(d + (int)len), Crc32(res.AsSpan((int)o + 4, (int)len + 4)));
+                    return res;
+                }
+                o += 12 + len;
+            }
+        }
+        return null;
+    }
 
     internal static Bitmap Recolor(Bitmap src, int hueShift, int satShift, int valShift, bool protectGrays)
     {
@@ -526,21 +541,7 @@ sealed class ColorRecolorPanel : UserControl
             float hs = hueShift / 360f;
             float ss = satShift / 100f;
             float vs = valShift / 100f;
-            for (int i = 0; i < px.Length; i++)
-            {
-                int p = px[i];
-                int a = (p >>> 24) & 0xFF;
-                int r = (p >>> 16) & 0xFF;
-                int g = (p >>> 8) & 0xFF;
-                int b = p & 0xFF;
-                RgbToHsv(r, g, b, out float hh, out float sat, out float val);
-                if (protectGrays && sat < 0.30f) continue;   // grays stay untouched
-                hh = (hh + hs % 1f + 1f) % 1f;
-                sat = Clamp01(sat + ss);
-                val = Clamp01(val + vs);
-                HsvToRgb(hh, sat, val, out int r2, out int g2, out int b2);
-                px[i] = (a << 24) | (r2 << 16) | (g2 << 8) | b2;
-            }
+            for (int i = 0; i < px.Length; i++) px[i] = ShiftColor(px[i], hs, ss, vs, protectGrays);
         }
 
         var dst = new Bitmap(w, h, PixelFormat.Format32bppArgb);
@@ -635,6 +636,103 @@ sealed class ColorRecolorPanel : UserControl
         return ms.ToArray();
     }
 
+    // GDI+ compresses PNG poorly: try every filter and the per-row choice at the highest level, keep
+    // the smallest. Fully transparent pixels lose their unseen color; below 8 bits colors are rounded.
+    internal static byte[] EncodePngTight(Bitmap bmp, int bits, out bool alpha)
+    {
+        int w = bmp.Width, h = bmp.Height;
+        int[] px = ReadArgb(bmp, w, h, new Rectangle(0, 0, w, h));
+        alpha = px.Any(p => (p >>> 24) != 255);
+        int bpp = alpha ? 4 : 3, stride = w * bpp;
+        var tone = new byte[256];
+        int max = (1 << bits) - 1;
+        for (int i = 0; i < 256; i++) tone[i] = (byte)(((i * max + 127) / 255 * 255 + max / 2) / max);
+        var raw = new byte[stride * h];
+        for (int i = 0, o = 0; i < px.Length; i++, o += bpp)
+        {
+            int p = px[i] >>> 24 == 0 ? 0 : px[i];
+            (raw[o], raw[o + 1], raw[o + 2]) = (tone[(p >> 16) & 0xFF], tone[(p >> 8) & 0xFF], tone[p & 0xFF]);
+            if (alpha) raw[o + 3] = (byte)(p >>> 24);
+        }
+        var tries = new byte[6][];      // none, left, up, average, Paeth, best filter of each row
+        for (int f = 0; f < 6; f++) tries[f] = new byte[(stride + 1) * h];
+        for (int y = 0; y < h; y++)
+        {
+            int row = y * (stride + 1), pick = 0;
+            long least = long.MaxValue;
+            for (int f = 0; f < 5; f++)
+            {
+                var buf = tries[f];
+                long sum = 0;
+                buf[row] = (byte)f;
+                for (int x = 0; x < stride; x++)
+                {
+                    int at = y * stride + x;
+                    int l = x >= bpp ? raw[at - bpp] : 0, u = y > 0 ? raw[at - stride] : 0;
+                    int c = x >= bpp && y > 0 ? raw[at - stride - bpp] : 0;
+                    int guess = f switch { 0 => 0, 1 => l, 2 => u, 3 => (l + u) / 2, _ => Paeth(l, u, c) };
+                    byte d = (byte)(raw[at] - guess);
+                    buf[row + 1 + x] = d;
+                    sum += Math.Min(d, 256 - d);
+                }
+                if (sum < least) (least, pick) = (sum, f);
+            }
+            Array.Copy(tries[pick], row, tries[5], row, stride + 1);
+        }
+        var packed = new byte[6][];
+        System.Threading.Tasks.Parallel.For(0, 6, f =>
+        {
+            using var z = new MemoryStream();
+            using (var c = new System.IO.Compression.ZLibStream(z, System.IO.Compression.CompressionLevel.SmallestSize, true)) c.Write(tries[f]);
+            packed[f] = z.ToArray();
+        });
+        byte[] best = packed.MinBy(z => z.Length)!;
+        using var ms = new MemoryStream();
+        ms.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        var ihdr = new byte[13];
+        BinaryPrimitives.WriteInt32BigEndian(ihdr, w);
+        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4), h);
+        ihdr[8] = 8;
+        ihdr[9] = (byte)(bpp == 4 ? 6 : 2);
+        Chunk("IHDR"u8, ihdr);
+        Chunk("IDAT"u8, best);
+        Chunk("IEND"u8, []);
+        return ms.ToArray();
+
+        void Chunk(ReadOnlySpan<byte> type, byte[] body)
+        {
+            var c = new byte[body.Length + 12];
+            BinaryPrimitives.WriteInt32BigEndian(c, body.Length);
+            type.CopyTo(c.AsSpan(4));
+            body.CopyTo(c, 8);
+            BinaryPrimitives.WriteUInt32BigEndian(c.AsSpan(body.Length + 8), Crc32(c.AsSpan(4, body.Length + 4)));
+            ms.Write(c);
+        }
+    }
+
+    static int Paeth(int l, int u, int c)
+    {
+        int p = l + u - c, a = Math.Abs(p - l), b = Math.Abs(p - u), d = Math.Abs(p - c);
+        return a <= b && a <= d ? l : b <= d ? u : c;
+    }
+
+    static uint Crc32(ReadOnlySpan<byte> d)
+    {
+        uint crc = 0xFFFFFFFF;
+        foreach (byte b in d)
+        {
+            crc ^= b;
+            for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? crc >> 1 ^ 0xEDB88320 : crc >> 1;
+        }
+        return ~crc;
+    }
+
+    static bool SamePixels(Bitmap a, Bitmap b)
+    {
+        var rect = new Rectangle(0, 0, a.Width, a.Height);
+        return ReadArgb(a, a.Width, a.Height, rect).AsSpan().SequenceEqual(ReadArgb(b, a.Width, a.Height, rect));
+    }
+
     internal static byte[] EncodeJpeg(Bitmap bmp, long q)
     {
         var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
@@ -653,7 +751,7 @@ sealed class ColorRecolorPanel : UserControl
         if (s == null) return;
         var src = GetSrc(s);
         if (src.Bmp == null) { SetStatus($"slot {s.Idx}: not a decodable image — nothing to recolor"); return; }
-        if (_busy) return;
+        if (_queue.Busy) return;
         int hue = _tHue.Value, sat = _tSat.Value, val = _tVal.Value;
         bool prot = _chkGray.Checked;
         if (hue == 0 && sat == 0 && val == 0)
@@ -661,104 +759,53 @@ sealed class ColorRecolorPanel : UserControl
             SetStatus("all sliders are zero — move one, or this recolor would be a no-op");
             return;
         }
-        SetBusy(true);
-        int rowIdx = s.Idx; // rows were added in Idx order; verified defensively below
-        if (rowIdx < _grid.Rows.Count && (_grid.Rows[rowIdx].Tag as ImageSwap.Slot)?.Idx == s.Idx)
-        {
-            _grid.Rows[rowIdx].Cells[6].Value = "working…";
-            _grid.Rows[rowIdx].Cells[6].Style.ForeColor = Ui.Accent2;
-        }
-        SetStatus($"slot {s.Idx}: recoloring {s.Width}x{s.Height}…");
+        string desc = $"H{FmtSigned(hue)}° S{FmtSigned(sat)} V{FmtSigned(val)}{(prot ? ", gray-prot" : "")}";
         try
         {
             var srcBmp = src.Bmp;
-            var result = await Task.Run(() =>
+            bool same = await Task.Run(() =>
             {
-                var b = Recolor(srcBmp, hue, sat, val, prot);
-                int budget = s.Budget;
-                byte[] bytes;
-                if (s.Kind == ImageSwap.ImgKind.Png)
-                {
-                    bytes = EncodePng(b);
-                    if (bytes.Length > budget) bytes = EncodeJpeg(b, 92);
-                }
-                else bytes = EncodeJpeg(b, 92);
-                var so = ImageSwap.Swap(s, bytes, msg => SetStatus($"slot {s.Idx}: {msg}"));
-                return (So: so, Bmp: b);
+                lock (srcBmp) { using var b = Recolor(srcBmp, hue, sat, val, prot); return SamePixels(srcBmp, b); }
             });
-            string desc = $"H{FmtSigned(hue)}° S{FmtSigned(sat)} V{FmtSigned(val)}{(prot ? ", gray-prot" : "")}";
-            var patch = new RomWriter.BlobPatch
+            if (same)
             {
-                Off = result.So.Off,
-                Data = result.So.Data,
-                Seq = result.So.Seq,
-                What = $"slot {s.Idx} recolored ({desc}) <- {result.So.Note}"
-            };
-            _recolors[s.Idx] = patch;
-            PatchesChanged?.Invoke();
-            if (rowIdx < _grid.Rows.Count)
-            {
-                _grid.Rows[rowIdx].Cells[6].Value = result.So.GapFallback ? "recolor (stream short — gap)" : "recolor — pending ROM save";
-                _grid.Rows[rowIdx].Cells[6].Style.ForeColor = result.So.GapFallback ? Ui.NodeWarn : Ui.NodeGreen;
+                SetStatus($"slot {s.Idx}: nothing would change{(prot ? "; its colors are grays, which are protected" : "")}");
+                return;
             }
-            SetStatus($"slot {s.Idx}: {desc} — {result.So.Note} | {result.So.Encodes} encode(s) | patch queued @0x{result.So.Off:X8} — save the ROM (Ctrl+R) to write it");
-        }
-        catch (Exception ex)
-        {
-            if (rowIdx < _grid.Rows.Count)
+            if (IsDisposed || _queue.Busy) return;
+            SetStatus($"slot {s.Idx}: recoloring {s.Width}x{s.Height}…");
+            string note = "";
+            var so = await _queue.ApplyAsync(s, () =>
             {
-                _grid.Rows[rowIdx].Cells[6].Value = "FAILED";
-                _grid.Rows[rowIdx].Cells[6].Style.ForeColor = Ui.NodeRed;
-            }
-            SetStatus($"slot {s.Idx}: recolor FAILED — {ex.Message}");
+                byte[]? own = RecolorPalette(src.Data, hue, sat, val, prot);
+                if (own != null) return own;
+                Bitmap b;
+                lock (srcBmp) b = Recolor(srcBmp, hue, sat, val, prot);
+                using (b) (own, note) = EncodeFor(s, b);
+                return own;
+            }, true, $"recolored ({desc})", src.Data, msg => SetStatus($"slot {s.Idx}: {msg}"));
+            SetStatus($"slot {s.Idx}: {desc}{(note.Length > 0 ? $" ({note})" : "")} — {so.Note} | {so.Encodes} encode(s) | queued — save the ROM (Ctrl+R) to write it");
         }
-        finally
-        {
-            SetBusy(false);
-        }
+        catch (Exception ex) { SetStatus($"slot {s.Idx}: recolor FAILED — {ex.Message}"); }
     }
 
-    void ClearRecolor()
+    async void ClearRecolor()
     {
         var s = SelSlot();
-        if (s == null) return;
-        if (_recolors.Remove(s.Idx))
+        if (s == null || _queue.Busy) return;
+        if (_queue.For(s) is not { Recolor: true }) { SetStatus($"slot {s.Idx}: no recolor is queued there"); return; }
+        try
         {
-            PatchesChanged?.Invoke();
-            RefreshStatusColumn();
-            SetStatus($"slot {s.Idx}: recolor cleared ({_recolors.Count} recolor(s) still queued)");
+            await _queue.ClearAsync(s);
+            SetStatus($"slot {s.Idx}: original image restored ({_queue.Count} edit(s) still queued)");
         }
-        else SetStatus($"slot {s.Idx}: no recolor is queued there");
-    }
-
-    void RefreshStatusColumn()
-    {
-        foreach (DataGridViewRow row in _grid.Rows)
-        {
-            var s = row.Tag as ImageSwap.Slot;
-            if (s == null) continue;
-            var cell = row.Cells[6];
-            if (_recolors.ContainsKey(s.Idx))
-            {
-                cell.Value = "recolor — pending ROM save";
-                cell.Style.ForeColor = Ui.NodeGreen;
-            }
-            else if (Convert.ToString(cell.Value) == "working…" || Convert.ToString(cell.Value) == "FAILED"
-                || Convert.ToString(cell.Value)?.StartsWith("recolor (stream short") == true)
-            {
-                // keep transient statuses written by ApplyRecolor
-            }
-            else
-            {
-                cell.Value = "";
-                cell.Style.ForeColor = Ui.Dim;
-            }
-        }
+        catch (Exception ex) { SetStatus($"slot {s.Idx}: clear FAILED — {ex.Message}"); }
     }
 
     void SetBusy(bool b)
     {
-        _busy = b;
+        _grid.Enabled = _filter.Enabled = !b;   // the swap rewrites data that selecting a row reads
+        _bSave.Enabled = _bClose.Enabled = !b;
         _bApply.Enabled = !b;
         _bReset.Enabled = !b;
         _bClear.Enabled = !b;

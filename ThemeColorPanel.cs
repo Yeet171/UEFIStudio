@@ -1,18 +1,9 @@
-// ThemeColorPanel.cs — "Colors" module of the BIOS Customization hub.
-//
-// Theme-color remap: scans EVERY image slot once and builds the inventory of
-// colors the UI actually paints with (quantized RGB buckets, merged when their
-// average colors are close). This ROM has NO global palette — the setup UI is
-// image/sprite-driven, so the inventory IS the palette: highlight bars, menu
-// row backgrounds, accent icons, banners. Pick one (e.g. the ASRock blue
-// #04ACFC highlight family) and remap it to a new color across every slot
-// that uses it.
-//
-// Mapping is HSV-delta based: pixels within `tol` RGB distance of the source
-// color get the source->target hue rotation plus saturation/value deltas, so
-// shading and antialiasing survive the remap. Re-encode + pinned-length
-// surgery is the same proven path as swaps (ImageSwap.Swap); each patched
-// slot becomes a RomWriter.BlobPatch merged into the hub's shared list.
+// "Colors" module of the BIOS Customization hub. The ROM has no global palette (the UI is
+// image-driven), so this inventories the colors used across EVERY image slot (quantized RGB buckets,
+// close ones merged) and remaps a picked one everywhere.
+// Pixels within `tol` RGB distance get the source->target hue rotation plus saturation/value deltas,
+// so shading and antialiasing survive. Each patched slot goes through ImageSwap.Swap and becomes a
+// RomWriter.BlobPatch in the hub's shared list.
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -25,10 +16,8 @@ sealed class ThemeColorPanel : UserControl
     readonly Dictionary<int, RomWriter.BlobPatch> _patches = new();   // keyed by slot Idx
 
     public event Action? PatchesChanged;
-    // Target-section patches only: off-target (ROM-wide mode) patches carry blob
-    // offsets that live in the OWNING section's own blob, so they must not mix
-    // into the flat target coordinate channel — SnapshotSectionPatches groups
-    // those by owner section instead.
+    // Target-section patches only: ROM-wide patches carry offsets in their OWNING section's blob, so
+    // SnapshotSectionPatches groups those separately.
     public List<RomWriter.BlobPatch> SnapshotPatches() =>
         _patches.Where(kv => _slots[kv.Key].OwnSec < 0)
                 .Select(kv => kv.Value).OrderBy(p => p.Off).ToList();
@@ -652,6 +641,7 @@ sealed class ThemeColorPanel : UserControl
             {
                 ImageSwap.SlotModel.StoreRecord => $"fits — pad {budget - bytes.Length:N0} B, whole-store re-encode toward stream {s.StreamLen:N0} (FF-gapped if short)",
                 ImageSwap.SlotModel.ContainerItem => $"fits — pad {budget - bytes.Length:N0} B, data pinned to {budget:N0} B (item header verbatim)",
+                ImageSwap.SlotModel.PinnedRec => $"fits — pad {budget - bytes.Length:N0} B, image pinned to {budget:N0} B (record header kept)",
                 ImageSwap.SlotModel.GalleryRec => $"fits — pad {budget - bytes.Length:N0} B, image pinned to {budget:N0} B (record header verbatim)",
                 _ => $"fits — pad {budget - bytes.Length:N0} B, tuned to stream {s.StreamLen:N0} exactly",
             }

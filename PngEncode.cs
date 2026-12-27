@@ -1,32 +1,14 @@
-// PngEncode.cs — lossless PNG re-encode candidates for the image-swap rescue ladder.
-//
-// Why this exists: section/store slots pin the replacement image's byte budget and (for
-// sections) the LZMA stream length. When the user's PNG fits neither as-is nor across pad
-// seeds 1..60, the old code fell straight through to the JPEG quality ladder - converting
-// PNG -> JPEG, dropping alpha, and turning the small icons to mush (Z890 12-22 transplant:
-// 21 of 112 swaps converted; the small-icon cluster took all of them). A zlib IDAT is
-// near-incompressible under LZMA, but the PNG itself can still shrink: factory PNGs carry
-// LZMA-recoverable redundancy, and better per-row filter selection plus a stronger deflate
-// recovers most of it. PngFactory re-emits an EXISTING png (bit surgery - it preserves the
-// input's zlib entropy); encoding from pixels is the only lever that lowers the stream
-// floor, which is what this file does.
-//
-// Pixels come from PngDecode (direct IDAT inflate + unfilter) whenever the file is a plain
-// non-interlaced 8/16-bit PNG: GDI+'s load/blit round-trip premultiplies alpha and rounds on
-// the way back, distorting RGB at semi-transparent pixels (Z890 probe: 56% of bytes differed
-// on a 26x27 icon), which alone cost ~85% more deflate. Exotic formats (Adam7, sub-8-bit)
-// fall back to the GDI+ blit path.
-//
-// Candidates (each acceptance-tested by the caller: byte budget + stream floor), best
-// compression first when pixels decoded:
-//   1. manual encoder, per-row filter by min sum-abs, DeflateStream Optimal.
-//   2. manual encoder, per-row filter by min sum-of-squares, DeflateStream Optimal.
-//   3. manual encoder RGB (color type 2) - only when the source is fully opaque, so no
-//      transparency is dropped (the whole point of keeping the PNG).
-//   4. GDI+ native encoder (off the decoded pixels when available - faithful; off a GDI+
-//      blit otherwise).
-// Manual output is 8-bit non-interlaced with the factory chunk grammar (IHDR + IDAT<=8192
-// + IEND, zlib 78 DA), so PngFactory can re-emit it at the exact budget like a factory PNG.
+// Lossless PNG re-encode candidates for image swaps that do not fit as-is, tried before the JPEG
+// ladder. Better row filters and stronger deflate lower the size and the LZMA stream floor, which
+// PngFactory cannot do.
+// Pixels come from PngDecode, or a GDI+ blit for formats it does not support.
+// Candidates, each checked by the caller:
+// 1. Manual encoder, row filter by min sum-abs.
+// 2. Manual encoder, row filter by min sum-of-squares.
+// 3. Manual RGB (color type 2), only when fully opaque.
+// 4. GDI+ native encoder.
+// Manual output is 8-bit non-interlaced IHDR + IDAT<=8192 + IEND, zlib 78 DA, so PngFactory can
+// re-emit it at the exact budget.
 
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -128,9 +110,8 @@ static class PngEncode
         return b;
     }
 
-    // One manual PNG: 8-bit, non-interlaced, color type rgb?2:6, per-row filter chosen by
-    // the score mode, zlib(78 DA)+DeflateStream Optimal, factory chunk grammar. Pixels are
-    // straight R,G,B,A; rgb strips the alpha channel (caller guarantees it is all 255).
+    // One manual 8-bit PNG: color type rgb?2:6, row filter by score mode, zlib(78 DA) Optimal. Pixels
+    // are straight RGBA; with rgb the caller guarantees alpha is all 255.
     static byte[] EncodePng(int w, int h, byte[] rgba, ScoreMode mode, bool rgb)
     {
         int bpp = rgb ? 3 : 4;

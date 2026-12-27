@@ -1,53 +1,25 @@
-// RomWriter.cs — Phase-3 write-back: rebuild the FULL ROM image after HII edits.
-//
-// Pipeline (Rebuild):
-//   1. Discover the target LZMA section in the original ROM (FfWalker.LocateSection).
-//   2. Place the editor's work blob back into the decoded section blob at decOff
-//      (the editor may be bound to a carved inner file, e.g. the Setup file, or to
-//      the whole decoded blob - decOff==0 then).
-//   3. Materialize suppression splices (work coords + decOff -> blob coords).
-//   4. Walk the reconstructed blob as the inner FV (FfWalker.WalkInnerFv: +0x10 first,
-//      scanned fallback for Z97Ex4-class blobs); attribute every acted splice event to
-//      the inner file/section whose range contains it.
-//   5. Patch size fields in the materialized blob: inner FvLen, ext-hdr ExtSize fields
-//      preceding a volume, every inner file Size, every inner section Size. Output
-//      coordinate mapping:
-//         outOff(Y) = Y + sum(delta_e for acted events with e.Off <= Y)
-//      (exact for surviving bytes; proven against Splicer.Materialize's invariant
-//      ms.Length - pos == sum(deltas). Deletes at e.Off <= Y shift everything after
-//      them left; inserts shift right. Field-intersection guard throws if an event
-//      would split a field's own bytes.)
-//   6. Re-encode the blob with the ORIGINAL section's props/dict (Lzma7zEnc
-//      re-frames [props][dict][usize][stream]). Marked encode first when it fits the
-//      original payload region (gap mode); unmarked fallback for exact-fit/growth.
-//      Tier 0 (checked before any of this): VERBATIM no-edit - empty events + empty
-//      patches + work blob byte-identical to the factory decode => the input image is
-//      returned unchanged (zero movement on any board, encoder-fidelity-independent).
-//   7. Rebuild the outer FV body: files before the target verbatim; target file with
-//      patched Size + patched section header + new payload; in GAP MODE the Size fields
-//      keep their ORIGINAL values and the payload shortfall becomes a fill-byte gap up
-//      to the old section end, so nothing after the target moves (hardware-proven: the
-//      Z890's vendor tables hold absolute u32 refs into the file AFTER the LZMA section;
-//      shifting it left when the stream shrank broke 8 of them -> POST 4F hang). In
-//      growth mode the old size-patch + right-shift logic applies. Files after verbatim,
-//      Align8 pads and free-space fill with the image's actual fill byte (0xFF here),
-//      FV header copied VERBATIM (this ROM's FV checksums do not match the standard
-//      algorithm - never recompute), everything outside the FV verbatim.
-//
-// Invariants enforced: image length preserved (body fills exactly to vol.Vend),
-// Materialize net delta == sum of acted event deltas, target file Off unchanged in
-// the output (all preceding bytes are verbatim), section payload == framing+stream.
+// Rebuilds the full ROM image after HII edits. Rebuild pipeline:
+// 0. No edits at all: return the input image unchanged.
+// 1. Locate the target LZMA section.
+// 2. Place the work blob into the decoded section at decOff (0 = whole blob).
+// 3. Materialize splices (work coords + decOff -> blob coords).
+// 4. Walk the blob as the inner FV; attribute each acted splice to its file/section.
+// 5. Patch inner FvLen, ext-hdr ExtSize, file and section sizes. outOff(Y) = Y + sum(delta_e for acted
+// events with e.Off <= Y); throws if an event would split a field.
+// 6. Re-encode with the original props/dict: marked if it fits the original region, else unmarked.
+// 7. Rebuild the outer FV. GAP MODE keeps the Size fields and fills the shortfall so nothing after the
+// target moves (vendor tables hold absolute refs past the section; shifting them hung a Z890 at POST
+// 4F). Growth mode patches sizes and shifts right. The FV header is copied verbatim, never recomputed.
+// Invariants: image length preserved; Materialize net delta == sum of acted deltas; target file Off
+// unchanged; section payload == framing+stream.
 
 namespace BiosEditor;
 
 static class RomWriter
 {
-    /// <summary>Same-region replacement inside the decoded blob (e.g. image-swap surgery:
-    /// new framed payload bytes at the section's PayOff). Off is in ORIGINAL blob coordinates
-    /// (as scanned on the pristine decoded blob); Rebuild translates it through the acted
-    /// splice deltas. Applied AFTER splice materialize and size-field patching; length-
-    /// invariant surgery keeps every offset valid, but shorter patches are allowed (the region
-    /// tail keeps its old bytes - usize-capped decoders never read past usize).</summary>
+    /// <summary>Same-region replacement inside the decoded blob. Off is in ORIGINAL blob coordinates;
+    /// Rebuild translates it through the splice deltas and applies it after size patching. A shorter
+    /// patch leaves the region tail's old bytes.</summary>
     public sealed class BlobPatch
     {
         public int Off;
@@ -66,24 +38,18 @@ static class RomWriter
         public int DecOff;
         public uint OrigSecSize, NewSecSize;
         public uint OrigFileSize, NewFileSize;
-        // True when gap/exact mode kept the ORIGINAL section+file Size fields (actual span
-        // = payload+gap+endmark = original size); false on the GROWN+shift path where the
-        // fields track the new payload length. Verify paths use this to compute the expected
-        // field values mode-independently.
+        // True when gap/exact mode kept the ORIGINAL section+file Size fields; false on the
+        // GROWN+shift path. Verify paths use it to compute expected values.
         public bool SizeFieldsKept;
         public int OrigPayloadLen, FramedLen;
         public int Splices, ActedSplices;
         public int InnerPatchedFiles, InnerPatchedSections;
         public bool InnerFv;
-        // Size-field patches applied in step 5 (inner file/section Size, FvLen, ext-hdr
-        // ExtSize), with offsets ALREADY in output (post-splice) coordinates. Exposed so
-        // verify paths can complete an independently assembled expected blob.
+        // Size-field patches from step 5, offsets ALREADY in output coordinates. Exposed for verify
+        // paths that assemble an expected blob.
         public readonly List<(int Off, int Len, byte[] Val, string What)> PatchedFields = new();
-        // Gap-preserving tail (mixed free space): the factory gap after the last walked file
-        // was neither all-FF nor all-00 (ASRock X99: 6.4 MB of FF with a 153-byte _FIT_ island
-        // at 0xDF0000). The writer then preserves the gap TAIL verbatim - growth eats the gap
-        // from its front (validated pure fill), islands keep their absolute addresses, image
-        // length and every byte from the (shrunk) gap start to Vend are factory-identical.
+        // Mixed free space (e.g. a _FIT_ island inside FF fill): the gap TAIL is preserved verbatim
+        // and growth eats the gap from its front, so islands keep their absolute addresses.
         public bool GapPreserved;
         public int GapStart, GapLen;
         public readonly List<string> Warnings = new();
@@ -95,10 +61,8 @@ static class RomWriter
         public int Off, Delta, PrevLen;
     }
 
-    // ROM-save re-encode capability: a GUID-defined type-02 section with an LZMA/HP/MS
-    // GUID, or a type-01 Compressed section whose ctype decode succeeded (codec "AMI-LZMA"
-    // = 13-byte AMI LZMA framing, or "TIANO"/"EFI11" = 8-byte Tiano/EFI1.1 framing).
-    // AMD-Zlib, LZMAF86 and RAW sections have no re-encode support yet.
+    // Re-encodable: type-02 GUID-defined with an LZMA/HP/MS GUID, or type-01 Compressed that decoded
+    // as AMI-LZMA, TIANO or EFI11. AMD-Zlib, LZMAF86 and RAW are not supported.
     public static bool ReEncodable(byte[] rom, FfSection sec)
     {
         if (sec.Decoded == null) return false;
@@ -126,11 +90,8 @@ static class RomWriter
         if (sec.Decoded == null)
             throw new InvalidOperationException($"section 0x{sec.Off:X8}: decode failed - cannot rebuild");
         byte[] decoded = sec.Decoded;
-        // Tiano/EFI1.1 sections carry an 8-byte framing {packedSize, dataSize} at the
-        // payload instead of the 13-byte AMI LZMA header (props/dic/usize). The codec
-        // strings come from the decode-side algorithm resolution (Decompress maps
-        // AlgorithmEfi11 -> "EFI11", everything else -> "TIANO") and map 1:1 back onto
-        // Tiano.Pack's algorithm argument, so re-packing with it reproduces the decode.
+        // Tiano/EFI1.1 payloads have an 8-byte {packedSize, dataSize} framing instead of the 13-byte
+        // LZMA header. The codec string maps 1:1 to Tiano.Pack's algorithm.
         bool tiano = sec.Codec == "TIANO" || sec.Codec == "EFI11";
         int pay = sec.Off + sec.DataOffset;
         int secEnd = sec.Off + (int)sec.Size;
@@ -147,10 +108,8 @@ static class RomWriter
         int origPayloadLen = (int)sec.Size - sec.DataOffset;
         rep.OrigSecSize = sec.Size; rep.OrigFileSize = file.Size; rep.OrigPayloadLen = origPayloadLen;
 
-        // -- 2. place the work blob back into the decoded blob.
-        // Content-replacement (Gigabyte logo): decOff==0 with a work length DIFFERENT from
-        // the decoded blob means the work IS the entire new blob - the section content is a
-        // single wrapper record (not an FV), so no inner size-field patching applies.
+        // -- 2. place the work blob back. decOff==0 with a DIFFERENT work length means the work IS the
+        // entire new blob (Gigabyte logo wrapper record, not an FV): no inner size patching.
         byte[] full;
         if (decOff == 0 && work.Length != decoded.Length)
         {
@@ -158,10 +117,9 @@ static class RomWriter
         }
         else
         {
-            // ASSUMPTION: work.Length == the carved region's original length. HiiEditorForm's
-            // ApplyEdit overwrites in place and never resizes _work, so this holds for every
-            // GUI-reachable state. If resizing edits are ever added, extend this to a 3-piece
-            // re-span AND shift-patch the inner FFS size fields between the edit and blob end.
+            // ASSUMPTION: work.Length == the carved region's original length (GUI edits never resize
+            // _work). Resizing edits would need a 3-piece re-span and shifted inner FFS size fields
+            // here.
             if (decOff < 0 || decOff + work.Length > decoded.Length)
                 throw new InvalidOperationException($"decOff 0x{decOff:X8} + work {work.Length:N0} B exceeds decoded blob {decoded.Length:N0} B");
             full = new byte[decoded.Length];
@@ -169,12 +127,8 @@ static class RomWriter
             Array.Copy(work, 0, full, decOff, work.Length);
         }
 
-        // -- 2b. VERBATIM no-edit fallback: when the caller changed nothing (no splice events,
-        // no blob patches, and the placed work blob is byte-identical to the factory decode),
-        // the correct rebuild is the input image itself. Zero movement guaranteed on ANY board
-        // regardless of encoder fidelity - e.g. Z97Ex4-class boards (dic=0x00800000) whose
-        // factory stream the C# port cannot reproduce byte-exactly (+7.5 KB on a pure no-edit
-        // re-encode would otherwise GROWN+shift everything past the target file).
+        // -- 2b. Nothing changed: return the input image. Some factory streams cannot be reproduced
+        // byte-exactly, so a no-edit re-encode could otherwise grow and shift later files.
         if (evs.Count == 0 && (patches == null || patches.Count == 0)
             && full.Length == decoded.Length && full.AsSpan().SequenceEqual(decoded))
         {
@@ -210,10 +164,11 @@ static class RomWriter
             throw new InvalidOperationException($"Materialize net {blob.Length - full.Length:+#;-#;0} != sum of acted event deltas {netDelta:+#;-#;0}");
 
         // -- 4. inner FV walk (structure in ORIGINAL coordinates) + attribution.
-        var patchOff = new List<int>();     // output offsets of patched size fields
+        var patchOrig = new List<int>();    // ORIGINAL offsets of patched size fields
         var patchLen = new List<int>();
         var patchVal = new List<byte[]>();
         var patchWhat = new List<string>();
+        var padEvents = new List<SpliceEvent>(); // alignment-pad events (filled in the file loop)
         // Deferred inner-file data-checksum tasks (applied AFTER the 5b blob patches: a
         // patch region can overwrite body bytes, so the sums must run on the final blob).
         var innerCksum = new List<(FfFile F, long NewSize, int Rule)>();
@@ -230,12 +185,12 @@ static class RomWriter
                     throw new InvalidOperationException(
                         $"splice event @0x{a.Off:X8} ({(a.PrevLen > 0 ? "delete" : "insert")}) intersects {what} at 0x{origOff:X8} ({len} B) - field would be split");
             }
-            int oo = OutOff(origOff, acted);
-            patchOff.Add(oo);
+            // Resolve output offsets at apply time (step 5): alignment-pad events found below can
+            // still shift them.
+            patchOrig.Add(origOff);
             patchLen.Add(len);
             patchVal.Add(val);
             patchWhat.Add(what);
-            rep.PatchedFields.Add((oo, len, val, what));
         }
 
         var (ivol, innerFvOff) = FfWalker.WalkInnerFv(full); // +0x10 first; Z97Ex4-class blobs scan
@@ -258,38 +213,6 @@ static class RomWriter
                 foreach (var f in v.Files) { allFiles.Add(f); if (f.EmbeddedVol != null) Collect(f.EmbeddedVol); }
             }
             Collect(ivol);
-
-            // FvLen fields (walker convention: FvLength at voff+0x20): each volume's field
-            // covers [Off, Off+fieldValue); every acted event inside that span grows/shrinks it.
-            // (For the top volume this equals blob.Length - Off, since its span covers the blob.)
-            foreach (var v in allVols)
-            {
-                long fv = ReadLe64(full, v.Off + 0x20);
-                long d = 0;
-                foreach (var a in acted)
-                    if (a.Off >= v.Off && a.Off < v.Off + fv) d += a.Delta;
-                if (d != 0) AddPatch(v.Off + 0x20, 8, LeBytes(fv + d, 8), $"FvLen @0x{v.Off + 0x20:X8}");
-            }
-
-            // Extended section header immediately preceding a volume (u24 0xFFFFFF MARKER at
-            // v.Off-8, type at v.Off-5, ExtSize u32 at v.Off-4): its ExtSize covers
-            // [extStart, extStart+ExtSize), which includes this volume's whole span, so the
-            // delta rule is ExtSize += d. (Gigabyte F4b blob2: rec2 @0x08 ExtSize = 8+FvLen =
-            // 0x1D0B008 - u32-sized, far beyond the u24 marker's own range.)
-            foreach (var v in allVols)
-            {
-                if (v.Off < 8) continue;
-                if (full[v.Off - 8] != 0xFF || full[v.Off - 7] != 0xFF || full[v.Off - 6] != 0xFF) continue;
-                long fv = ReadLe64(full, v.Off + 0x20);
-                long d = 0;
-                foreach (var a in acted)
-                    if (a.Off >= v.Off && a.Off < v.Off + fv) d += a.Delta;
-                if (d == 0) continue;
-                long es = ReadLe32(full, v.Off - 4);
-                if (es + d < 0 || es + d > 0xFFFFFFFF)
-                    throw new InvalidOperationException($"ext-hdr ExtSize @0x{v.Off - 4:X8}: patched size {es + d} out of u32 range");
-                AddPatch(v.Off - 4, 4, LeBytes(es + d, 4), $"ext-hdr ExtSize @0x{v.Off - 4:X8}");
-            }
 
             var fileDelta = new Dictionary<int, long>();
             var secDelta = new Dictionary<int, long>();
@@ -318,9 +241,8 @@ static class RomWriter
                 if (f.HdrSize != 24 && f.HdrSize != 28 && f.HdrSize != 32)
                     throw new InvalidOperationException($"inner file 0x{f.Off:X8}: unexpected HdrSize {f.HdrSize}");
                 int so = f.HdrSize == 24 ? 20 : 24, sn = f.HdrSize == 24 ? 3 : (f.HdrSize == 28 ? 4 : 8);
-                // Scratch copy of the FACTORY header: FileIcRule validates against
-                // pre-patch bytes, then the Size patch lands here too, then FileIcFix
-                // recomputes the lo byte (hi byte stays factory - see FileIcRule).
+                // Scratch copy of the FACTORY header: FileIcRule validates pre-patch bytes, then the
+                // Size patch lands here and FileIcFix recomputes the lo byte.
                 byte[] fhdr = new byte[f.HdrSize];
                 Array.Copy(full, f.Off, fhdr, 0, f.HdrSize);
                 int icRule = FileIcRule(fhdr, f.HdrSize);
@@ -333,17 +255,160 @@ static class RomWriter
                 }
                 else
                     rep.Warnings.Add($"inner file 0x{f.Off:X8}: IntegrityCheck lo NOT recomputed - no rule reproduces the factory value");
-                // Data checksum (hdr+0x11) task - the file's body grew/shrank or its content
-                // changed via materialized splices, so the stored complement is stale. Rule
-                // validated against the pre-materialize bytes in `full`; applied post-5b.
+                // Data checksum (hdr+0x11): body changed, so the stored byte is stale. Validate the
+                // rule against `decoded` (pre-edit bytes), not `full`, which already carries the work
+                // overlay. Applied after 5b.
                 if ((f.Attr & 0x40) != 0)
                 {
-                    int tRule = DataCksumRule(full[f.Off + 0x11], full, f.Off + f.HdrSize, (int)f.Size - f.HdrSize);
+                    int tRule = DataCksumRule(decoded[f.Off + 0x11], decoded, f.Off + f.HdrSize, (int)f.Size - f.HdrSize);
                     if (tRule >= 0) innerCksum.Add((f, nv, tRule));
                     else rep.Warnings.Add($"inner file 0x{f.Off:X8}: data checksum NOT recomputed - no rule reproduces the factory value");
                 }
                 rep.InnerPatchedFiles++;
             }
+
+            // Alignment padding: the next file starts 8-byte aligned (from the volume BODY), so a size
+            // delta can change the pad there. Packed boundaries (FfFile.NextPacked) have no pad and
+            // must not gain or lose bytes. The shift is carried along the chain until a padded
+            // boundary absorbs it.
+            // Boundary events belong to NO file body, so they stay out of fileDelta/secDelta and are
+            // folded in by a second Materialize pass below.
+            foreach (var v in allVols)
+            {
+                long shift = 0; // displacement of the current file's start inside this volume
+                foreach (var f in v.Files)
+                {
+                    long oldEnd = (long)f.Off + f.Size;
+                    if (f.Size < 24 || oldEnd > v.Vend) break; // raw area: the walk stopped here
+                    long d = fileDelta.TryGetValue(f.Off, out long fd) ? fd : 0;
+                    shift += d;
+                    if (shift == 0 || f.NextPacked) continue;
+                    long oldPad = -(oldEnd - v.BodyOff) & 7;
+                    if (oldEnd + oldPad > v.Vend) break; // last file, volume ends before the boundary
+                    long newPad = -(oldEnd + shift - v.BodyOff) & 7;
+                    long padDelta = newPad - oldPad;
+                    if (padDelta == 0) continue;
+                    int gapAt = (int)oldEnd;
+                    string why = $"(file 0x{f.Off:X8} size {f.Size:X}->{f.Size + d:X}, pad {oldPad}->{newPad})";
+                    if (padDelta > 0)
+                    {
+                        int pOff = gapAt + (int)oldPad; // old next-file position
+                        byte padFill = 0xFF;
+                        if (oldPad > 0)
+                        {
+                            bool allSame = true;
+                            for (int i = 1; i < oldPad; i++)
+                                if (full[gapAt + i] != full[gapAt]) { allSame = false; break; }
+                            if (allSame) padFill = full[gapAt];
+                        }
+                        var padBytes = new byte[padDelta];
+                        Array.Fill(padBytes, padFill);
+                        padEvents.Add(new SpliceEvent { Off = pOff, Next = padBytes, Desc = $"align pad +{padDelta} @0x{pOff:X8} {why}" });
+                    }
+                    else
+                    {
+                        int delLen = (int)(-padDelta);
+                        int delAt = gapAt + (int)newPad; // tail of the old padding
+                        padEvents.Add(new SpliceEvent { Off = delAt, Prev = full[delAt..(delAt + delLen)], Desc = $"align pad -{delLen} @0x{delAt:X8} {why}" });
+                    }
+                    shift += padDelta;
+                }
+            }
+
+            // Second Materialize pass: alignment-pad events shift everything past each boundary, so
+            // recompute the blob, acted list and patch offsets with the combined events (`full`
+            // coordinates).
+            if (padEvents.Count > 0)
+            {
+                var shifted2 = new List<SpliceEvent>(shifted);
+                foreach (var pe in padEvents) shifted2.Add(pe);
+                var (blob2, matWarns2) = Splicer.Materialize(full, shifted2, out var outOffs2);
+                foreach (var w in matWarns2) rep.Warnings.Add("materialize(pad): " + w);
+                acted.Clear();
+                long netDelta2 = 0;
+                for (int i = 0; i < shifted2.Count; i++)
+                {
+                    if (outOffs2[i] < 0) continue; // skipped by Materialize (overlap / prev mismatch)
+                    int d = shifted2[i].Next.Length - shifted2[i].Prev.Length;
+                    acted.Add(new Acted { Off = shifted2[i].Off, Delta = d, PrevLen = shifted2[i].Prev.Length });
+                    netDelta2 += d;
+                }
+                acted.Sort((a, b) => a.Off.CompareTo(b.Off));
+                if ((long)blob2.Length - full.Length != netDelta2)
+                    throw new InvalidOperationException($"Materialize(pad) net {blob2.Length - full.Length:+#;-#;0} != sum of acted event deltas {netDelta2:+#;-#;0}");
+                blob = blob2;
+                rep.ActedSplices = acted.Count;
+                long padNet = 0;
+                foreach (var pe in padEvents) padNet += pe.Next.Length - pe.Prev.Length;
+                rep.Warnings.Add($"alignment padding: {padEvents.Count} boundary event(s) folded in (net {padNet:+#;-#;0} B)");
+            }
+
+            // FvLen (voff+0x20) covers [Off, Off+value): add every acted event inside the span,
+            // content splices AND alignment pads.
+            foreach (var v in allVols)
+            {
+                long fv = ReadLe64(full, v.Off + 0x20);
+                long d = 0;
+                foreach (var a in acted)
+                    if (a.Off >= v.Off && a.Off < v.Off + fv) d += a.Delta;
+                if (d != 0) AddPatch(v.Off + 0x20, 8, LeBytes(fv + d, 8), $"FvLen @0x{v.Off + 0x20:X8}");
+                // Pre-FV u24 length record equal to the FV's end offset (v.Off + FvLen), on some
+                // nested FVs. Patched only when the factory value satisfies that identity.
+                if (v.Off >= 4 && d != 0)
+                {
+                    long pre = full[v.Off - 4] | ((long)full[v.Off - 3] << 8) | ((long)full[v.Off - 2] << 16);
+                    if (pre == v.Off + fv)
+                        AddPatch(v.Off - 4, 3, LeBytes(v.Off + fv + d, 3), $"inner pre-FV u24 @0x{v.Off - 4:X8}");
+                }
+                // FV header checksum (voff+0x32): u16 words over the header sum to 0. A resized
+                // FvLength must rebalance it or firmware rejects the volume (Z97Ex4 hung at D7). Only
+                // done when the factory value satisfies the rule.
+                if (d != 0)
+                {
+                    int hl = full[v.Off + 0x30] | (full[v.Off + 0x31] << 8);
+                    if (hl >= 0x34 && hl <= full.Length - v.Off && (hl & 1) == 0)
+                    {
+                        long s0 = 0;
+                        for (int k = 0; k < hl; k += 2)
+                            s0 += full[v.Off + k] | (full[v.Off + k + 1] << 8);
+                        if ((s0 & 0xFFFF) == 0)
+                        {
+                            // Simulate the patched header (new FvLength field, old checksum
+                            // field kept) and solve for the value that restores sum == 0.
+                            var nf = LeBytes(fv + d, 8);
+                            long s1 = 0;
+                            for (int k = 0; k < hl; k += 2)
+                            {
+                                int w = (k >= 0x20 && k < 0x28)
+                                    ? nf[k - 0x20] | (nf[k - 0x20 + 1] << 8)
+                                    : full[v.Off + k] | (full[v.Off + k + 1] << 8);
+                                s1 += w;
+                            }
+                            int csum = full[v.Off + 0x32] | (full[v.Off + 0x33] << 8);
+                            int cNew = (csum - (int)(s1 & 0xFFFF)) & 0xFFFF;
+                            AddPatch(v.Off + 0x32, 2, LeBytes(cNew, 2), $"FV hdr checksum @0x{v.Off + 0x32:X8}");
+                        }
+                    }
+                }
+            }
+
+            // Extended section header right before a volume (u24 0xFFFFFF at v.Off-8, type at v.Off-5,
+            // ExtSize u32 at v.Off-4): ExtSize covers the whole volume, so ExtSize += d.
+            foreach (var v in allVols)
+            {
+                if (v.Off < 8) continue;
+                if (full[v.Off - 8] != 0xFF || full[v.Off - 7] != 0xFF || full[v.Off - 6] != 0xFF) continue;
+                long fv = ReadLe64(full, v.Off + 0x20);
+                long d = 0;
+                foreach (var a in acted)
+                    if (a.Off >= v.Off && a.Off < v.Off + fv) d += a.Delta;
+                if (d == 0) continue;
+                long es = ReadLe32(full, v.Off - 4);
+                if (es + d < 0 || es + d > 0xFFFFFFFF)
+                    throw new InvalidOperationException($"ext-hdr ExtSize @0x{v.Off - 4:X8}: patched size {es + d} out of u32 range");
+                AddPatch(v.Off - 4, 4, LeBytes(es + d, 4), $"ext-hdr ExtSize @0x{v.Off - 4:X8}");
+            }
+
             foreach (var f in allFiles)
                 foreach (var s in f.Sections)
                 {
@@ -358,8 +423,12 @@ static class RomWriter
         }
 
         // -- 5. apply patches (sorted, non-overlapping).
-        if (patchOff.Count > 0)
+        if (patchOrig.Count > 0)
         {
+            // Resolve output offsets through the FINAL acted list (alignment-pad events may
+            // have been folded in after the patches were recorded).
+            var patchOff = new List<int>(patchOrig.Count);
+            foreach (var o in patchOrig) patchOff.Add(OutOff(o, acted));
             var order = Enumerable.Range(0, patchOff.Count).OrderBy(i => patchOff[i]).ToArray();
             int prevEnd = -1;
             foreach (int i in order)
@@ -368,14 +437,15 @@ static class RomWriter
                     throw new InvalidOperationException($"patched fields overlap at output 0x{patchOff[i]:X8} ({patchWhat[i]})");
                 prevEnd = patchOff[i] + patchLen[i];
             }
-            foreach (int i in order) Array.Copy(patchVal[i], 0, blob, patchOff[i], patchLen[i]);
+            foreach (int i in order)
+            {
+                Array.Copy(patchVal[i], 0, blob, patchOff[i], patchLen[i]);
+                rep.PatchedFields.Add((patchOff[i], patchLen[i], patchVal[i], patchWhat[i]));
+            }
         }
 
-        // -- 5b. blob-level patches (image-swap surgery): region replacements applied after
-        // splice materialize + size patching. Patch offsets are ORIGINAL coordinates (the
-        // scanner ran on the pristine decoded blob), so each is translated through OutOff
-        // like every other size field. Length-invariant patches keep all offsets valid;
-        // shorter ones leave the region tail's old bytes in place (gap semantics).
+        // -- 5b. blob-level patches, after splices and size patching. Offsets are ORIGINAL
+        // coordinates, translated through OutOff; shorter patches leave the region tail's old bytes.
         if (patches != null && patches.Count > 0)
         {
             var ptrans = new List<(int OutOff, BlobPatch Pt)>();
@@ -408,9 +478,8 @@ static class RomWriter
             foreach (var (oo, pt) in ptrans) Array.Copy(pt.Data, 0, blob, oo, pt.Data.Length);
         }
 
-        // Inner-file data checksums on the FINAL blob content (post-5b - a blob patch may have
-        // overwritten body bytes since the step-4 validation). Offsets are output coordinates:
-        // the header sits at OutOff(f.Off) and the (new-size) body follows it.
+        // Inner-file data checksums on the FINAL blob (5b may have overwritten body bytes). Offsets
+        // are output coordinates.
         foreach (var (f, nv, rule) in innerCksum)
         {
             int hOut = OutOff(f.Off, acted);
@@ -420,32 +489,17 @@ static class RomWriter
             blob[hOut + 0x11] = Cksum8(blob, hOut + f.HdrSize, ckLen);
         }
 
-        // -- 6. re-encode with the original framing parameters.
-        // Lzma7zEnc = port of 7-Zip 26.02's LZMA1 optimal parser (algo=1, fb=32, mc=32,
-        // btMode=1, 4-byte hash, lc/lp/pb/dic from the section header).
-        // Verified byte-exact vs factory payload on ASUS X670E CAP and ASRock Z890 BIOS.ROM;
-        // a no-edit save therefore reproduces the original section size exactly.
-        //
-        // Payload sizing strategy (hardware-verified on Z890 OCF, 2026-12-19):
-        //   a) Encode WITH end marker first. If it fits the original payload region
-        //      (framed.Length <= origPayloadLen) -> GAP MODE: section/file Size fields keep
-        //      their original values, the shortfall becomes a fill-byte gap after the stream,
-        //      and nothing after the target section moves. The end marker matters: a decoder
-        //      reading past usize stops cleanly at the marker instead of decoding the gap
-        //      (E3 "FLOP-unshift.ROM" boots; an unmarked stream + gap decodes the gap as
-        //      garbage under an uncapped model).
-        //   b) Marked doesn't fit (only when the unmarked stream is within ~6 B of exact -
-        //      i.e. no-edit saves): re-encode WITHOUT marker. Exact fit keeps no-edit saves
-        //      byte-identical to factory; a sub-exact fit in this tiny window uses an
-        //      unmarked gap (hardware-unverified - flagged with a warning).
-        //   c) Neither fits -> try the python liblzma fallback (OuterPy): compresses better
-        //      (~34 KB on the Z890), end-marked; if it fits -> GAP MODE, zero movement.
-        //      V12b (python outer + FF gap, everything else stock) BOOTED purple on Z890.
-        //   d) Python fails/absent -> the stream GREW: unmarked stream, old size-patch +
-        //      shift path (FLOP-4F risk on boards with absolute refs past the section).
-        // Tiano/EFI1.1 sections take the separate branch below: Tiano.Pack (verified port
-        // of tiano.cpp's packer - byte-identical to the factory streams and to the
-        // TianoCompress.exe oracle), no end-marker cascade, no python fallback.
+        // -- 6. re-encode with the original framing parameters (Lzma7zEnc: byte-exact vs factory on
+        // verified boards). Payload sizing:
+        // a) WITH end marker first. If it fits the original region: GAP MODE, sizes kept, shortfall
+        // filled. The marker stops a decoder that reads past usize before it reaches the gap.
+        // b) Only the unmarked stream fits: exact fit keeps no-edit saves byte-identical; a sub-exact
+        // unmarked gap is hardware-unverified and warns.
+        // c) Neither fits: python liblzma fallback (OuterPy, end-marked, compresses better); if it
+        // fits, GAP MODE.
+        // d) Otherwise the stream GREW: unmarked, size-patch + shift (risky on boards with absolute
+        // refs past the section).
+        // Tiano/EFI1.1 takes the separate branch below: no end-marker cascade, no python fallback.
         byte[] framed;
         bool marked, gap;
         string encNote = "";
@@ -492,16 +546,9 @@ static class RomWriter
         if (newSecSize < sec.DataOffset + (tiano ? 8 : 13)) throw new InvalidOperationException($"new section size {newSecSize} below payload floor");
         rep.NewSecSize = (uint)newSecSize; rep.FramedLen = framed.Length; rep.SizeFieldsKept = gap;
 
-        // -- 7. outer FV rebuild.
-        // Fill byte: the image's actual free-space byte after the last walked file. A MIXED
-        // gap (neither all-FF nor all-00) no longer throws: ASRock X99EX43.81 carries a
-        // 153-byte _FIT_ island inside a 6.46 MB all-FF gap and the old uniformity demand
-        // made the whole board unsupportable (2026-12-20). Majority byte decides the fill
-        // (alignment pads + section gap pads), and the gap itself is preserved verbatim at
-        // the tail (step 7b): growth eats the gap from its FRONT after the dropped prefix is
-        // validated pure fill, so islands keep their absolute addresses and a no-edit rebuild
-        // reproduces the factory gap byte-exactly. The old "walk may have stopped early"
-        // danger is now confined to the dropped prefix, which is checked at write time.
+        // -- 7. outer FV rebuild. Fill byte = majority byte of the free space after the last walked
+        // file. A mixed gap is preserved verbatim at the tail (7b); the prefix dropped by growth is
+        // checked to be pure fill at write time.
         byte fill = vol.EmptyByte;
         byte[]? gapOrig = null;
         if (vol.Files.Count > 0)
@@ -538,24 +585,15 @@ static class RomWriter
         for (int i = 0; i < vol.Files.Count; i++)
         {
             var f = vol.Files[i];
-            // The walker appends the tail "phantom" record (0xFF free space read as a file
-            // header, size 0xFFFFFFFF) before breaking on it, so invalid records are always
-            // last — stop here and let the tail fill cover the rest.
+            // The walker appends a tail "phantom" record (free space read as a header) last: stop here
+            // and let the tail fill cover the rest.
             if ((long)f.Off + f.Size > rom.Length) break;
             if (!ReferenceEquals(f, file))
             {
                 body.Write(rom, f.Off, (int)f.Size); // content verbatim (source offsets stay old coords)
-                // Walkers re-tile sequentially: the next file sits at Align8 of THIS file's
-                // actual end, so the pad count must be measured from the actual body
-                // position - not from old-coord fend+shift. Those coincide only when the
-                // target growth is a multiple of 8; with any other delta the old formula
-                // left every later file misaligned by the accumulated drift and the FV
-                // walk desynced (X299 GROWN+shift +210 ≡ 2 mod 8: the file after the next
-                // one landed 2 B early, UEFIExtract lost 800 of 893 files, found only by
-                // report-mode comparison 2026-12-20). Position-based padding is
-                // byte-identical to the old formula whenever shift == 0 (all FFS offsets
-                // are 8-aligned, so both reduce to (-Size) mod 8) and keeps the output
-                // walkable for any shift.
+                // The next file sits at Align8 of THIS file's actual end, so measure the pad from the
+                // actual body position, not old-coord fend+shift (wrong whenever the shift is not a
+                // multiple of 8).
                 int aEnd = (int)(vol.BodyOff + body.Position);
                 for (int j = aEnd; j < FfConst.Align8(aEnd); j++) body.WriteByte(fill);
             }
@@ -591,13 +629,9 @@ static class RomWriter
                         else if (s.HdrSize == 8) WriteLe(shdr, 4, newSecSize, 4);
                         else throw new InvalidOperationException($"target section 0x{s.Off:X8}: unexpected HdrSize {s.HdrSize}");
                         body.Write(shdr, 0, shdr.Length);
-                        // Between the section header and the payload sits the body header:
-                        // GUID-defined Name+Attributes for type-02, or [ulen u32][ctype u8]
-                        // for type-01 Compressed. Copy verbatim, EXCEPT type-01's ulen must
-                        // track the new blob length (the encoder's size field - AMI usize /
-                        // Tiano dataSize - already says blob.Length, step 6 verified, and
-                        // decoders cap at ulen, so a stale value would truncate the
-                        // re-encoded stream).
+                        // Body header between section header and payload: GUID+Attributes (type-02) or
+                        // [ulen u32][ctype u8] (type-01). Copied verbatim, except type-01's ulen must
+                        // track the new blob length or decoders truncate.
                         int payOff = s.Off + s.DataOffset;
                         if (payOff < s.Off + s.HdrSize)
                             throw new InvalidOperationException($"target section 0x{s.Off:X8}: DataOffset {s.DataOffset} < HdrSize {s.HdrSize}");
@@ -614,9 +648,8 @@ static class RomWriter
                             else body.Write(rom, s.Off + s.HdrSize, bhLen);
                         }
                         body.Write(framed, 0, framed.Length);
-                        // Gap mode: Size fields keep their original values, so pad the payload
-                        // shortfall with the fill byte up to the OLD section end. The end marker
-                        // (when used) stops an over-reading decoder before it reaches the gap.
+                        // Gap mode: Size fields are kept, so pad the payload shortfall with the fill
+                        // byte up to the OLD section end.
                         int secEndOld = s.Off + (int)s.Size;
                         for (int j = payOff + framed.Length; j < secEndOld; j++) body.WriteByte(fill);
                         cursor = secEndOld; // old span prefix (hdr+bodyhdr) + new payload(+gap) replace the old section
@@ -630,10 +663,8 @@ static class RomWriter
                 int fEndOld = f.Off + (int)f.Size;
                 if (cursor > fEndOld) throw new InvalidOperationException($"target file pieces end 0x{cursor:X8} past old file end 0x{fEndOld:X8}");
                 if (cursor < fEndOld) body.Write(rom, cursor, fEndOld - cursor);
-                // Data checksum (hdr+0x11): the file DATA just changed (payload / gap / tail),
-                // so the stored complement must track it when the CHECKSUM attribute is set.
-                // Validate the factory rule against the factory body first (DataCksumRule),
-                // then recompute over the new body range in the stream and patch the byte back.
+                // Data checksum (hdr+0x11) must track the new file data when the CHECKSUM attribute is
+                // set: validate the factory rule, then recompute over the new body and patch.
                 long fileStartBody = f.Off - vol.BodyOff;
                 if (body.Position - fileStartBody != newFileSize)
                     throw new InvalidOperationException($"target file 0x{f.Off:X8}: written content {body.Position - fileStartBody} != patched size {newFileSize}");
@@ -679,14 +710,10 @@ static class RomWriter
         {
             if (gapOrig != null)
             {
-                // 7b. Gap-preserving tail. The gap shrinks/grows from its FRONT only; the
-                // preserved suffix stays anchored at Vend, so every byte from the new gap
-                // start to Vend is factory-identical (islands, end-of-gap padding, all of it).
-                // Growth (need < g0): drop the first g0-need gap bytes - each MUST be the fill
-                // byte, else real data (a too-early walk stop, an island near the gap start)
-                // would be silently erased and we throw instead. Shrink (need >= g0): body got
-                // smaller - prepend fill, then the WHOLE original gap (island absolute address
-                // still preserved: newGapStart+islOff+(need-g0) == oldGapStart+islOff).
+                // 7b. Gap-preserving tail: the gap changes from its FRONT only, so the suffix stays
+                // anchored at Vend. Growth drops the first g0-need bytes, each of which MUST be fill
+                // or we throw (real data would be erased). Shrink prepends fill, then the whole
+                // original gap.
                 int g0 = gapOrig.Length;
                 if (need >= g0)
                 {
@@ -779,17 +806,11 @@ static class RomWriter
         for (int i = 0; i < n; i++) { d[o + i] = (byte)(v & 0xFF); v >>= 8; }
     }
 
-    // FFS file header IntegrityCheck: u16 at +16. The LO byte is a size-dependent
-    // checksum; the HI byte has no derivable rule (searched all 76 Z97Ex4 factory
-    // headers - every candidate ~1/76 by chance), so hi stays the factory copy.
-    // The rule differs by board, so it is validated against the FACTORY (pre-patch)
-    // header bytes instead of assumed. Candidate rules for the lo byte:
-    //   R1: (-sum(all header bytes except IC[16..18])) & 0xFF
-    //   R2: same but also excluding the last header byte (at HdrSize 24 that is
-    //       the State byte; the two rules differ by the last byte's value -
-    //       Z97Ex4 validates R2 76/76, R1 0/76)
-    // Returns the rule that reproduces the factory lo byte, or -1 if none does
-    // (caller then leaves the IC alone and warns).
+    // FFS header IntegrityCheck (u16 at +16). The LO byte is a header checksum whose rule differs by
+    // board, so validate against FACTORY bytes; the HI byte has no known rule and stays factory.
+    // R1: (-sum(header bytes except IC[16..18])) & 0xFF
+    // R2: same, also excluding the last header byte (State at HdrSize 24)
+    // Returns the matching rule, or -1 (caller leaves the IC alone and warns).
     internal static int FileIcRule(byte[] hdr, int hdrSize)
     {
         if (hdrSize < 18) return -1;
@@ -820,19 +841,12 @@ static class RomWriter
         hdr[16] = (byte)(-s & 0xFF);
     }
 
-    // ========================================================================
-    // FFS data checksum (hdr+0x11). When FFS_ATTRIB_CHECKSUM (0x40) is set the
-    // stored byte is the 8-bit two's complement of the file DATA sum (UEFIExtract
-    // FILE-010: data + stored == 0 mod 256). When the attribute is clear it holds
-    // a fixed 0xAA (rev2+) / 0x5A (rev1) that is body-independent - skip entirely.
-    // DataCksumRule validates the factory byte against the factory data BEFORE the
-    // edit (same philosophy as FileIcRule): the full body, or stripped of a trailing
-    // 2 bytes (rev-1 volume tail-present files - UEFIExtract excludes the tail from
-    // the data sum). Returns 0 (full body), 1 (tail-stripped) or -1 (no rule
-    // reproduces the factory - the caller warns and leaves the byte alone).
-    // NOTE: the header-checksum rules (FileIcRule R1/R2 and UEFIExtract) all EXCLUDE
-    // +0x11, so updating it never stales +0x10 - the two are order-independent.
-    // ========================================================================
+    // ---- FFS data checksum (hdr+0x11) ----
+    // With FFS_ATTRIB_CHECKSUM (0x40) set: 8-bit two's complement of the file data sum. When clear:
+    // fixed 0xAA (rev2+) / 0x5A (rev1), skipped.
+    // DataCksumRule validates the factory byte BEFORE the edit: 0 = full body, 1 = without the
+    // trailing 2 bytes (rev-1 tail), -1 = no match (caller warns and leaves it).
+    // Header-checksum rules exclude +0x11, so updating it never stales +0x10.
     internal static byte Cksum8(byte[] data, int off, int len)
     {
         long s = 0;
@@ -847,33 +861,14 @@ static class RomWriter
         return -1;
     }
 
-    // ========================================================================
-    // Inner-payload substitution (ASRock Z17EX47.51 class).
-    //
-    // A Setup file's IFR can live entirely BEHIND a GUID-defined AMI-LZMA
-    // section inside the file itself (Z17EX: section EE4E5898, 167,151-byte
-    // stream -> 881,794-byte payload). The raw carve is then LZMA noise:
-    // HiiScan records 0 string/form packages and the rename ladder exits 3
-    // with "nothing editable" even though the decoded payload is fully
-    // dialect-recognized (6 string pkgs, 153 forms).
-    //
-    // TrySubstitute carves the decoded payload instead. RebuildPayload
-    // re-encodes it (unmarked AMI framing, factory lc/lp/pb/dic), reassembles
-    // the file around the new stream (pre + stream + post), rewrites the size
-    // fields (file Size + IntegrityCheck, section Size, LZMA usize, FvLen,
-    // optional ext-header ExtSize) and hands the reconstructed blob to the
-    // regular Rebuild for the outer cascade.
-    //
-    // Substitution is EDITS-ONLY by design: the caller only tries it when the
-    // raw scans come up empty, and a zero-change rebuild then falls through
-    // to Rebuild's verbatim step 2b, so the inner stream's encoder fidelity
-    // never affects the zero-movement guarantee. Measured on Z17EX: this
-    // ladder engine (Lzma7zEnc) re-encodes the factory payload to 166,943 B
-    // vs the factory 167,151 (-0.12% - close, but NOT byte-exact), while the
-    // legacy ST port (LzmaEncoder - what a bare --encrt run measures) lands
-    // at 217,258 (+30%). The +160 B stream growth on the renamed artifact is
-    // content (renames + splice edits), not encoder drift.
-    // ========================================================================
+    // ---- Inner-payload substitution (ASRock Z17EX47.51 class) ----
+    // A Setup file's IFR can sit entirely behind a GUID-defined AMI-LZMA section inside the file, so a
+    // raw carve is LZMA noise. TrySubstitute carves the decoded payload instead. RebuildPayload
+    // re-encodes it (unmarked, factory lc/lp/pb/dic), reassembles the file, rewrites the size fields
+    // (file Size + IntegrityCheck, section Size, LZMA usize, FvLen, optional ExtSize) and hands the
+    // blob to Rebuild.
+    // Only tried when the raw scans come up empty. A zero-change rebuild hits Rebuild's verbatim step
+    // 2b, because this re-encode is NOT byte-exact vs factory.
     public sealed class InnerPayloadCtx
     {
         public int FileOff, FileLen;         // Setup file span in the blob
@@ -946,9 +941,8 @@ static class RomWriter
         byte[] stream = new byte[framed.Length - 13];
         Array.Copy(framed, 13, stream, 0, stream.Length);
 
-        // -- 3. reassemble the file: Pre (usize patched) + stream + Post. The usize field
-        //    sits past every legal file header (PayOff >= FileOff+HdrSize+4+16), so the
-        //    header bytes below are still factory when the IC rule is validated.
+        // -- 3. reassemble the file: Pre (usize patched) + stream + Post. usize sits past the file
+        // header, so the header is still factory when the IC rule is validated.
         int preLen = ctx.StreamOff - ctx.FileOff;
         int newFileLen = preLen + stream.Length + ctx.PostLen;
         byte[] fileBytes = new byte[newFileLen];
@@ -957,9 +951,8 @@ static class RomWriter
         Array.Copy(ctx.Post, 0, fileBytes, preLen + stream.Length, ctx.Post.Length);
         WriteLe(fileBytes, ctx.PayOff + 5 - ctx.FileOff, pm.Length, 8);
 
-        // -- 4. size fields on the file bytes (same field offsets and IC ordering as the
-        //    step-4 inner patching: rule validated against factory bytes BEFORE the size
-        //    patch, then the lo byte recomputed, hi byte stays factory).
+        // -- 4. size fields: validate the IC rule on factory bytes BEFORE the size patch, then
+        // recompute the lo byte (hi stays factory).
         long newSecLen = (long)(ctx.PayOff - ctx.SecOff) + 13 + stream.Length; // the section excludes trailing post bytes
         if (newSecLen < 0 || newSecLen > 0xFFFFFF) throw new InvalidOperationException($"inner section would grow to {newSecLen:N0} - out of the u24/u32 size field");
         int so = ctx.FileHdr == 24 ? 20 : 24, sn = ctx.FileHdr == 24 ? 3 : (ctx.FileHdr == 28 ? 4 : 8);
@@ -969,10 +962,8 @@ static class RomWriter
         foreach (var w in pmWarns) notes.Add("payload materialize: " + w);
         if (icRule > 0) FileIcFix(fileBytes, ctx.FileHdr, icRule);
         else notes.Add($"Setup file IntegrityCheck lo NOT recomputed - no rule reproduces the factory value (hdr[16]=0x{fileBytes[16]:X2})");
-        // Data checksum (hdr+0x11): the stream replacement changed the file body, so the
-        // stored complement is stale. Rule validated against the FACTORY body in the decoded
-        // blob; the new sum runs over fileBytes (header-checksum rules all exclude +0x11,
-        // so this is order-independent of the IC fix above).
+        // Data checksum (hdr+0x11) is stale: validate the rule against the FACTORY body, then sum the
+        // new fileBytes.
         if ((ctx.Decoded[ctx.FileOff + 0x19] & 0x40) != 0)
         {
             int dcRule = DataCksumRule(ctx.Decoded[ctx.FileOff + 0x11], ctx.Decoded, ctx.FileOff + ctx.FileHdr, ctx.FileLen - ctx.FileHdr);
@@ -1006,10 +997,8 @@ static class RomWriter
             notes.Add($"ext-hdr ExtSize @0x{ctx.FvOff - 4:X8} patched {es}->{es + delta}");
         }
 
-        // -- 6. hand off to the regular Rebuild: whole-blob mode (decOff=0, different
-        //    length), no blob-space events - the inner size fields are already written,
-        //    so step 4's delta-driven patch loops are no-ops (acted=[]) and steps 5-7 run
-        //    the normal outer cascade (growth eats the outer free space).
+        // -- 6. hand off to Rebuild in whole-blob mode (decOff=0, different length). Inner size fields
+        // are already written, so no splice events are passed.
         var rep = Rebuild(rom, secOff, blob2, 0, new List<SpliceEvent>());
         rep.Splices = evs.Count; rep.ActedSplices = evs.Count;
         rep.Warnings.InsertRange(0, notes);

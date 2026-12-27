@@ -1,26 +1,13 @@
-// CapsMode.cs -- headless find/widen for capped settings (voltage limits, ranges, string sizes).
-//
+// Headless find/widen for capped settings (voltage limits, ranges, string sizes).
 //   UEFIStudio.exe --caps <rom> [--filter=<regex>] [--setrange=<qid>:<min>:<max>[:<step>]]
-//                          [--setstep=<qid>:<step>] [--setopt=<qid>:<idx>=<value>]
-//                          [--cmp=<rom>] [--out=dir]
-//
-// Where the caps live (ground truth = ifrextractor 1.6.1 Rust parser, ported in IfrParser.cs;
-// the Rust structs name the triple MinMaxStepData8/16/32/64 and render "Size: N, Min, Max, Step"
-// for BOTH 0x05 OneOf and 0x07 Numeric):
-//   Numeric/OneOf: 12-byte question header (psid,hsid,qid,vsid,vsin,qf,f), then the Min/Max/Step
-//     triple at DataOff+12 / +12+gs / +12+2gs; element size gs = 1/2/4/8 selected by f(d+11) & 3.
-//   OneOf options (0x09): the value bytes are the op tail (DataOff+DataLen-vsz). REWRITING an
-//     existing option value is same-size (fine); ADDING/REMOVING options changes the op length,
-//     which the BlobDoc/RomWriter same-size chain cannot express (resize engine not implemented).
-//   String (0x1C): StrMinSize/StrMaxSize u8 at DataOff+11/+12.
-// --setrange/--setstep/--setopt are same-size rewrites and ride the exact --retarget pipeline:
-// AutoBind.ScanRom -> BrowserModel.Build -> BlobDoc.Apply -> sequential RomWriter.Rebuild, then
-// the output is re-walked (section decodes to pristine+edits) AND re-modeled (the new min/max/step
-// must be visible in the rebound model -- i.e. what a runtime HII browser would read).
-// Values: 0x-prefix = hex, else decimal; leading '-' = negative (wraps to the field width,
-// two's complement -- for signed offset ranges like -500..+500 mV). Flags repeat; qid may
-// match several questions (all hit).
-// Output: <stem>.caps.ROM. Exit: 0 pass · 1 --cmp mismatch · 2 failed check or usage · 3 no-bind/IO.
+//   [--setstep=<qid>:<step>] [--setopt=<qid>:<idx>=<value>] [--cmp=<rom>] [--out=dir]
+// Numeric/OneOf: Min/Max/Step at DataOff+12, +12+gs, +12+2gs, where gs = 1/2/4/8 from byte d+11 & 3.
+// OneOf option (0x09): value bytes are the op tail. String (0x1C): min/max size u8 at DataOff+11/+12.
+// All edits are same-size; options cannot be added here (see --dramvolt). The output is re-walked and
+// re-modeled to check the new values.
+// Values: 0x = hex, else decimal; a leading '-' wraps to the field width. Flags repeat; every question
+// with the qid is edited.
+// Output: <stem>.caps.ROM. Exit: 0 pass, 1 --cmp mismatch, 2 failed check or usage, 3 no bind/IO.
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
@@ -36,10 +23,8 @@ static class CapsMode
         Console.WriteLine($"[{(pass ? "OK  " : "FAIL")}] {name} -- {detail}");
     }
 
-    // A parsed cap value. 0x-prefix -> hex, else decimal; leading '-' -> negative, which wraps
-    // to the field width at apply time (two's complement -- signed offset ranges exist: Z890
-    // DLVR "Core Voltage Offset" stores min 0xFE0C max 0x1F4 = -500..+500 mV). Width fit is
-    // validated per question at apply time (gs known there).
+    // Parsed cap value: 0x = hex, else decimal. Negatives wrap to the field width when applied, where
+    // the width is known and validated.
     readonly struct CapVal
     {
         public readonly ulong Raw;     // non-negative: the value; negative: two's-complement bits
@@ -68,16 +53,24 @@ static class CapsMode
         }
         // Semantic value for comparisons/warnings (saturating; min>max heuristic only).
         public long Sgn => Neg ? unchecked((long)Raw) : Raw > long.MaxValue ? long.MaxValue : (long)Raw;
-        // Negative always fits via wrap; non-negative must fit the width (unless 64-bit).
-        public bool Fits(int gs) => Neg || gs * 8 >= 64 || Raw < (1UL << (gs * 8));
+        // Does the value fit a field of gs bytes without losing information?
+        //  - 64-bit field: anything fits.
+        //  - non-negative: must be < 2^width (unsigned range).
+        //  - negative: its two's-complement form must fit the signed width [-2^(w-1), -1];
+        //    otherwise truncation would silently drop sign/high bits (e.g. -5000 -> 0x78 in a u8).
+        public bool Fits(int gs)
+        {
+            int w = gs * 8;
+            if (w >= 64) return true;
+            if (w <= 0) return Raw == 0;                                   // degenerate zero-width field
+            if (Neg) return unchecked((long)Raw) >= -(1L << (w - 1));      // two's-complement signed range
+            return Raw < (1UL << w);                                       // unsigned range
+        }
         public ulong Wrap(int gs) => gs * 8 >= 64 ? Raw : Raw & ((1UL << (gs * 8)) - 1);
     }
 
-    // AMI prompt strings carry display tags ({a1# color, {f3# font, {p200# format …}, each
-    // stored with its own leading ESC byte, plus ANSI color escapes (ESC [1;37;m … ESC [;;m)
-    // mixed into the text (Z890-era boards, verified by byte dump). Strip tags + CSI + any
-    // leftover ESC for readability in listings/messages. Filters run against the CLEANED
-    // name -- what the user sees. Display-only: byte edits still go through raw offsets.
+    // Strip AMI display tags ({a1#, {f3#, {p200#...), their ESC bytes and ANSI colour codes. Display
+    // and filtering only; edits use raw offsets.
     static readonly Regex PromptTags = new(@"\{[A-Za-z0-9]+#", RegexOptions.Compiled);
     static readonly Regex AnsiCsi = new(@"\x1b\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
     static string Clean(string s) => AnsiCsi.Replace(PromptTags.Replace(s, ""), "").Replace("\x1b", "");

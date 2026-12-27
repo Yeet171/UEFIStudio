@@ -1,77 +1,34 @@
-// ImageSwapCore.cs — image-slot scanner + swap-surgery engine.
-//
-// Scan(decoded): raw-scans a decoded LZMA blob for image slots in THREE embedding models:
-//   Section       - PI-style nested LZMA sections (type 0x02, LZMA GUID) whose content is
-//                   [le24 len][wrapper byte][image magic] — one image per section (Z890 G1..G5,
-//                   any board's FFS-wrapped image sections).
-//   StoreRecord   - ASUS packed image store (x670e CAP): one LZMA section whose content is a
-//                   master header + 408 fixed-size records, each holding one PNG. Swap =
-//                   place into the shared content + re-encode the whole section (FF-gapped).
-//   ContainerItem - ASUS loose-item container (x670e CAP): chains of "AA 02 00" items in raw
-//                   blob space (128-item chain: 107 PNG + 1 BMP + ACPI/palette items). Swap =
-//                   pin the item's data region (header verbatim); the big blob re-encode
-//                   carries the change.
-//   RawRecord   - Gigabyte driver-bank records (Z890 A-ELITE-X F4b): typ-0x07 driver files
-//                   carry a 0x10 PE32 section whose .rsrc leaf holds a chain of raw image
-//                   records [u8 0x18/0x19][u32 LE dataLen][image]. Swap = per-file 0x10-section
-//                   splice with the full PE patch set pre-applied (record lens, directory Size,
-//                   leaf A, .rsrc VSize/RawSize, .reloc VAddr/RawPtr, SizeOfImage/InitData);
-//                   byte-identical twin records in other files are propagated (overwrite).
-//   FreeformRec - Gigabyte B-record files: 24B file hdr + one [u24 rsz][0x02][LZMA GUID]
-//                   record whose content is [le24][u8][opt GUID][image][trailer <=64B] with
-//                   le24 == image natural end (LenAdj 0 measured). Swap = whole-record splice,
-//                   unmarked re-encode (no stream pin); smaller -> pad, larger -> grow as-is.
-//   GalleryRec  - AMI splash-gallery records in raw blob space. Three verified grammars,
-//                   each pinning the image length explicitly, so a same-length pin keeps
-//                   every size field invariant:
-//                     G-A "cc-record" (AB350/B550/Z490): [cc 00][u8 idx][u8 codec]
-//                       [u32 LE size][image], size == image length exact, codec
-//                       02=DIB 04=JPEG 07=PNG (header-driven scan - DIB records carry
-//                       no magic, and the FUN head can sit ~16 KB before the first
-//                       record, so neither anchors detection);
-//                     G-B "tag-len" (B650): [u8 18/19][u32 LE len][image], len == image
-//                       length exact (contiguous chain on B650; per-record validation);
-//                     G-C "rel-end" (Z97Ex4): [le24 B][u8 18/19][image], B == 4 + image
-//                       length (the end relative to the record start; gaps 36-43 B).
-//                   Swap = ContSwap-pattern pin: record header + image region pinned,
-//                   header verbatim except the codec/tag byte where the format mapping
-//                   is observed (G-A 02/04/07, G-B 18=JPEG/19=PNG; G-C's u8 is 0x19 on
-//                   every format - not format-coded, kept). DIB records keep their 20 B
-//                   opaque prefix, get a canonical info header and a pinned pixel area.
-// The raw scan does not care which FFS wrapping a board uses.
-//
-// Swap(slot, img) dispatches on the model. Section slots build new content pinned to the
-// ORIGINAL content length:
-//   smaller image -> pad: JPEG = COM segments before the final EOI; PNG = factory-grammar
-//     re-emit (PngFactory) with bfP0/trailing fallbacks; anything else = trailing bytes.
-//   does not fit (byte budget or stream floor) -> format-preserving rescue ladder:
-//     a PNG input first tries lossless re-encodes (PngEncode: GDI+ + manual filter /
-//     deflate variants, alpha kept), so PNG slots stay PNG; then the JPEG quality ladder
-//     runs - same-format for JPEG inputs, cross-format conversion otherwise - gated by
-//     allowJpegConvert (GUI default true; the CLI skips the pair instead, via
-//     ImageSwapInfeasibleException, unless --allowjpeg). Inputs whose format has no lossless
-//     ladder of their own (BMP/GIF/Raw) are never converted unless that gate is open.
-//   Then entropy tuning: pad = (pad-M) binary-alphabet bytes + M full-entropy
-//   "dither" bytes; bisect M, then seed-sweep at the boundary, then single-byte
-//   hill-climb until Lzma7zEnc's stream hits the original stream length EXACTLY.
-//   The framed bytes then replace the old payload region 1:1: blob layout invariant,
-//   every offset/size field/vendor u32 ref still valid. (Algorithm proven by the
-//   V12/V12b work: exact-length purple G1 + python outer + FF gap BOOTS on Z890
-//   Taichi OCF — md5 687fa182, hardware-confirmed purple.)
-//
-// The tuner mirrors v12refine.py: binary-alphabet (A=2) pad body from Random(seed),
-// dither tail from the same rng stream; bisect for the largest M with stream <= target;
-// sweep seeds 1..60 at M in [lo-2, lo+4]; hill-climb single pad bytes (<=400 tries).
+// Image-slot scanner and swap engine.
+// Scan(decoded) finds slots in these models:
+//   Section: nested LZMA section holding [le24 len][wrapper byte][image].
+//   StoreRecord: ASUS packed store or MSI "$MsI$" bank, one LZMA section with many image records. A
+//   swap re-encodes the whole section.
+//   PinnedRec: the same store and bank records directly in raw blob space. The image length is pinned.
+//   ContainerItem: ASUS "AA 02 00" item chain in raw blob space. The item's data region is pinned.
+//   RawRecord: Gigabyte driver-bank PE .rsrc records [u8 0x18/0x19][u32 LE len][image]. A swap splices
+//   the 0x10 section with its PE fields patched; identical twins are swapped too.
+//   FreeformRec: Gigabyte [u24 size][0x02][LZMA GUID] record holding [le24][u8][opt
+//   GUID][image][trailer]. Spliced whole.
+//   GalleryRec: AMI splash gallery in raw blob space. The image length is pinned, so size fields stay
+//   valid:
+//     G-A: [cc 00][u8 idx][u8 codec 02 DIB/04 JPEG/07 PNG][u32 LE size][image]
+//     G-B: [u8 18 JPEG/19 PNG][u32 LE len][image]
+//     G-C: [le24 B][u8 0x19][image], B = 4 + image length
+// Swap for Section slots keeps the original content length:
+//   1. Smaller images are padded: JPEG COM segments, PNG via PngFactory (else a bfP0 chunk or trailing
+//   bytes), others trailing bytes.
+//   2. If it does not fit, try lossless PNG re-encodes, then the JPEG quality ladder. Converting other
+//   formats needs allowJpegConvert.
+//   3. Tune the pad's entropy (bisect, seed sweep, hill-climb) until the LZMA stream is EXACTLY the
+//   original length, so no blob offset moves.
 
 namespace BiosEditor;
 
 using System.Drawing;
 using System.Drawing.Imaging;
 
-/// <summary>Thrown when NO placement variant can fit a slot: the image busts the byte
-/// budget (and/or the stream floor) in every offered format. Batch callers (the CLI) turn
-/// this into a per-pair SKIP - the slot keeps its factory image; structural and internal
-/// errors stay plain InvalidOperationException and remain fatal.</summary>
+/// <summary>No variant of the image fits the slot. The CLI skips the pair; other exceptions stay
+/// fatal.</summary>
 public sealed class ImageSwapInfeasibleException : InvalidOperationException
 {
     public ImageSwapInfeasibleException(string message) : base(message) { }
@@ -81,16 +38,8 @@ static class ImageSwap
 {
     public enum ImgKind : byte { Jpeg = 0, Png = 1, Gif = 2, Bmp = 3, Dib = 4, Raw = 9 }
 
-    // How a slot's image is embedded (ASUS x670e-style ROMs need all three):
-    //   Section       - a nested LZMA section whose content is [wrapper][image]
-    //   StoreRecord   - one record inside a packed LZMA store section (ASUS: 408 PNGs
-    //                   in a single 2.5 MB section; swap = re-encode the whole store)
-    //   ContainerItem - one item of a loose "AA 02 00" item chain in raw blob space
-    //                   (ASUS: 128-item chain after the store; swap = pin the data region)
-    //   RawRecord   - one record of a Gigabyte driver-bank PE .rsrc chain (see file header)
-    //   FreeformRec - one Gigabyte B-record wrapper file (see file header)
-    //   GalleryRec  - one AMI splash-gallery record in raw blob space (see file header)
-    public enum SlotModel : byte { Section = 0, StoreRecord = 1, ContainerItem = 2, RawRecord = 3, FreeformRec = 4, GalleryRec = 5 }
+    // How a slot's image is embedded; see the file header.
+    public enum SlotModel : byte { Section = 0, StoreRecord = 1, ContainerItem = 2, RawRecord = 3, FreeformRec = 4, GalleryRec = 5, PinnedRec = 6 }
 
     public sealed class Slot
     {
@@ -115,17 +64,17 @@ static class ImageSwap
         public int RecOff;        // record header offset inside the parent content (image at RecOff+32)
         public int PngSize;       // u32 size field at RecOff == pinned image-region length
         public int ImgId;         // u16 image id at RecOff+0xE (preserved verbatim)
+        public bool IsBank;       // StoreRecord / PinnedRec: MSI "$MsI$" bank record instead of an ASUS store record
+        // PinnedRec: the same store/bank records lying directly in the decoded blob (no nested LZMA
+        // section around them). BlobOff == ImgOff, RecOff = record header.
         // ContainerItem:
         public int ItemOff;       // item header offset inside the blob (data at ItemOff+28)
         // RawRecord / FreeformRec (Gigabyte):
         public byte[]? Blob;      // the pristine decoded blob the slot was scanned from (PrevRegion carving)
         public int SecOff;        // RawRecord: enclosing 0x10 section header offset (splice = SecOff+4)
         public int OwnSec = -1;   // Hub ROM-wide mode (target section had 0 slots): the ROM offset
-                                  // of the section whose decoded blob this slot was scanned from.
-                                  // -1 = the hub's target section (patch Offs are target-blob
-                                  // coords, the normal single-section mode). >= 0 routes swaps as
-                                  // per-section content work (pristine blob + region replay)
-                                  // instead of flat target-blob patches.
+                                  // of the section this slot was scanned from. -1 = the hub's target
+                                  // section; >= 0 = per-section work instead of target-blob patches.
         public PeFile? Raw;       // RawRecord: owning driver-bank file (mutable PE state)
         public PeRec? Rec;        // RawRecord: this record's live state entry inside Raw
         public bool IsTargetContent; // FreeformRec target chosen via --sec: the section content IS the
@@ -138,11 +87,11 @@ static class ImageSwap
         public int Budget => Model == SlotModel.Section ? ContentLen - 4 : ImgLen;
         public string ModelName => Model switch
         {
-            SlotModel.StoreRecord => "store", SlotModel.ContainerItem => "container",
+            SlotModel.StoreRecord or SlotModel.PinnedRec => IsBank ? "bank" : "store", SlotModel.ContainerItem => "container",
             SlotModel.RawRecord => "raw", SlotModel.FreeformRec => "freeform",
             SlotModel.GalleryRec => "gallery", _ => "section",
         };
-        public string StreamDisplay => Model is SlotModel.ContainerItem or SlotModel.RawRecord or SlotModel.GalleryRec ? "—" : StreamLen.ToString("N0");
+        public string StreamDisplay => Model is SlotModel.ContainerItem or SlotModel.RawRecord or SlotModel.GalleryRec or SlotModel.PinnedRec ? "—" : StreamLen.ToString("N0");
 
         public string KindName => Kind switch
         {
@@ -151,8 +100,10 @@ static class ImageSwap
         };
         public string Desc => Model switch
         {
-            SlotModel.StoreRecord => $"store slot {Idx}: rec 0x{RecOff:X} id {ImgId} image {PngSize:N0} B " +
-                $"in store content {ContentLen:N0} stream {StreamLen:N0} (sec 0x{BlobOff:X8})",
+            SlotModel.StoreRecord => $"{ModelName} slot {Idx}: rec 0x{RecOff:X} id {ImgId} {KindName} {Width}x{Height} {PngSize:N0} B " +
+                $"in {ModelName} content {ContentLen:N0} stream {StreamLen:N0} (sec 0x{BlobOff:X8})",
+            SlotModel.PinnedRec => $"{ModelName} slot {Idx}: rec 0x{RecOff:X8} id {ImgId} {KindName} {Width}x{Height} {ImgLen:N0} B " +
+                $"@0x{BlobOff:X8} (record header kept, image pinned)",
             SlotModel.ContainerItem => $"container slot {Idx}: item 0x{ItemOff:X} data {ImgLen:N0} B " +
                 $"@0x{BlobOff:X8} {KindName} {Width}x{Height}",
             SlotModel.RawRecord => $"raw slot {Idx}: rec 0x{BlobOff:X8} {KindName} {Width}x{Height} {ImgLen:N0} B " +
@@ -166,13 +117,56 @@ static class ImageSwap
                 $"content {ContentLen:N0} stream {StreamLen:N0}",
         };
 
-        /// <summary>The slot's image, trimmed to its natural end (drop pad/trailing junk).
-        /// DIB gallery records are wrapped in a synthesized BMP file header so GDI+, the
-        /// GUI preview and the vision QC can open them (the pixel payload is untouched).</summary>
+        /// <summary>The slot's image trimmed to its natural end. DIB records get a BMP file header so
+        /// GDI+ can open them.</summary>
         public byte[] ImageBytes()
         {
+            if (Applied != null) return Applied;
             byte[] img = TrimImageAt(Content, ImgOff, ImgLen);
             return Kind == ImgKind.Dib ? WrapDib(img) : img;
+        }
+
+        // Undo state. OrigRegion = the slot's bytes before its first swap (null = never swapped).
+        // Applied = the queued image of a freeform slot, whose swap leaves Content alone.
+        public byte[]? OrigRegion;
+        public byte[]? Applied;
+
+        /// <summary>The part of Content that a swap rewrites.</summary>
+        (int Off, int Len) Region => Model switch
+        {
+            SlotModel.ContainerItem or SlotModel.PinnedRec => (BlobOff, ImgLen),
+            SlotModel.GalleryRec => (BlobOff, HdrSize + ImgLen),
+            _ => (ImgOff, ImgLen),
+        };
+
+        public void SavePristine()
+        {
+            var (o, n) = Region;
+            OrigRegion ??= Content[o..(o + n)];
+        }
+
+        public byte[] CopyRegion() { var (o, n) = Region; return Content[o..(o + n)]; }
+
+        public void PutRegion(byte[] b) => Array.Copy(b, 0, Content, Region.Off, b.Length);
+
+        /// <summary>Like ImageBytes, but always the image the ROM came with.</summary>
+        public byte[] OriginalImageBytes()
+        {
+            if (OrigRegion == null) return ImageBytes();
+            int h = Model == SlotModel.GalleryRec ? HdrSize : 0;
+            byte[] img = TrimImageAt(OrigRegion, h, OrigRegion.Length - h);
+            return Kind == ImgKind.Dib ? WrapDib(img) : img;
+        }
+
+        /// <summary>Bit depth of a BMP slot's original image.</summary>
+        public int BmpBits
+        {
+            get
+            {
+                var (d, o) = OrigRegion != null
+                    ? (OrigRegion, Model == SlotModel.GalleryRec ? HdrSize : 0) : (Content, ImgOff);
+                return d[o + 28] | d[o + 29] << 8;
+            }
         }
     }
 
@@ -226,17 +220,13 @@ static class ImageSwap
                     if (ff != null) slots.Add(ff);
                     continue;
                 }
-                // ASUS packed image store: content = master header + N fixed-size records
-                // each holding one PNG (x670e: 408). Not a single-image section.
-                var recs = WalkStore(content);
-                if (recs != null) AddStoreSlots(slots, recs, o, hdr, pay, (int)secEnd, props, dic, content);
+                // ASUS packed image stores and MSI "$MsI$" banks: many images in one section.
+                AddStoreSlots(slots, FindRecords(content), o, hdr, pay, (int)secEnd, props, dic, content);
                 continue;
             }
             if (clen != content.Length)
             {
-                // Gigabyte freeform wrapper with trailer (u8 0x19, image at +4):
-                // [le24][u8][image][trailer <= 64B]. Measured LenAdj = 0 (le24 == image natural
-                // end) on every Gigabyte wrapper; the +-8 window below keeps robustness.
+                // Gigabyte freeform wrapper: [le24][u8 0x19][image][trailer <= 64 B].
                 var ff = TryFreeformSlot(content, d, o, hdr, pay, (int)secEnd, props, dic, 4);
                 if (ff != null) slots.Add(ff);
                 continue;
@@ -256,16 +246,15 @@ static class ImageSwap
         }
         AddContainerSlots(slots, d);
         AddRawRecordSlots(slots, d);
+        AddPinnedSlots(slots, d);
         ScanGallery(slots, d);
         GroupTwins(slots);
         for (int i = 0; i < slots.Count; i++) slots[i].Idx = i;
         return slots;
     }
 
-    // ---- Gigabyte freeform B-record wrapper (shared by the scanner and TryTargetSlot):
-    // content = [le24 @0][u8 @3][opt GUID 16B @4..19 (u8 0x18 only)][image @imgoff][trailer].
-    // le24 must equal the image's natural end (LenAdj 0 measured; +-8 window), trailer <= 64 B.
-    // Returns null when the content is not a well-formed freeform wrapper.
+    // ---- Gigabyte freeform wrapper: [le24][u8][opt GUID, u8 0x18 only][image][trailer <= 64 B] ----
+    // le24 must equal the image's natural end (+-8). Null when malformed.
     static Slot? TryFreeformSlot(byte[] content, byte[] d, int secOff, int hdr, int pay, int secEnd,
         byte props, uint dic, int imgoff)
     {
@@ -294,13 +283,9 @@ static class ImageSwap
         };
     }
 
-    // Target-section content probe for --sec-selected sections whose content IS a wrapper
-    // record. Two shapes (both verified): the Gigabyte logo file (type-0x02 LZMA-GUID section,
-    // content = B-record wrapper) and the standalone wrapper sections (type-0x01 Compressed -
-    // 970EX/XAPEX/E7A70/Z97Ex4 logo sections: body [ulen u32][ctype u8], content =
-    // [le24][u8][image], le24 == len-1..len). The section header lives outside the content,
-    // so Scan can never discover these. Returns a slot flagged IsTargetContent (swap =
-    // content-replacement Rebuild, variable length; ReEncodable gates the re-encode path).
+    // Probe a --sec section whose content IS a wrapper record (Gigabyte logo file, or a standalone
+    // type-0x01 logo section). Scan cannot see these because the section header is outside the
+    // content. The slot is flagged IsTargetContent: its length may change.
     public static Slot? TryTargetSlot(byte[] rom, int secOff, byte[] decoded)
     {
         var rw = new FfWalker(rom);
@@ -377,37 +362,114 @@ static class ImageSwap
         return -1;
     }
 
-    // ---- ASUS packed image store (x670e CAP: one LZMA section holding 408 PNG records).
-    // Content layout (validated byte-exact on ROG CROSSHAIR X670E GENE 4104):
-    //   [le24 len][00] then master header [4:36] = 00000000 | 20000000 | ffff0000 | ffff0000 | 16x00
-    //   records from 36: [u32 imgSize@0][u32 0x20@4][u16 ffff@8][u16 000a@0xA][u16 ffff@0xC]
-    //                    [u16 imgId@0xE][u32 0@0x10][u32 0x04090030@0x14][u64 0@0x18][PNG@+32]
-    //   each record align4-padded; the walk must end at (or align4-truncate to) the content end.
-    sealed class StoreRec { public int Off, Size, Id; }
+    // ---- ASUS packed image store ----
+    // [le24 len][u8 type], master header [4:36], then records from 36, each 4-byte aligned:
+    // [u32 size][u32 0x20][u16 ffff][u16 000a][u16 ffff][u16 imgId @0xE][u32 0][u32 0x04090030][u64
+    // 0][image @+32]. Images are PNG with a few JPEG/BMP. The walk must end at the store end.
+    sealed class StoreRec { public int Off, Size, Id, ImgOff; public ImgKind Kind; public bool Bank; }
 
-    static List<StoreRec>? WalkStore(byte[] c)
+    // Walk a store at `b` of length `len`; record offsets are relative to `c`.
+    static List<StoreRec>? WalkStore(byte[] c, int b, int len)
     {
-        if (c.Length < 68) return null;
-        for (int i = 4; i < 8; i++) if (c[i] != 0) return null;
-        if ((c[8] | (c[9] << 8) | (c[10] << 16) | ((uint)c[11] << 24)) != 0x20) return null;
-        if (c[12] != 0xFF || c[13] != 0xFF || c[14] != 0 || c[15] != 0) return null;
-        if (c[16] != 0xFF || c[17] != 0xFF || c[18] != 0 || c[19] != 0) return null;
-        for (int i = 20; i < 36; i++) if (c[i] != 0) return null;
-        int len = c.Length;
+        if (len < 68 || (long)b + len > c.Length) return null;
+        for (int i = 4; i < 8; i++) if (c[b + i] != 0) return null;
+        if (Le32u(c, b + 8) != 0x20) return null;
+        if (c[b + 12] != 0xFF || c[b + 13] != 0xFF || c[b + 14] != 0 || c[b + 15] != 0) return null;
+        if (c[b + 16] != 0xFF || c[b + 17] != 0xFF || c[b + 18] != 0 || c[b + 19] != 0) return null;
+        for (int i = 20; i < 36; i++) if (c[b + i] != 0) return null;
         var recs = new List<StoreRec>();
         int o = 36;
         while (o + 40 <= len)
         {
-            if ((c[o + 4] | (c[o + 5] << 8) | (c[o + 6] << 16) | ((uint)c[o + 7] << 24)) != 0x20) return null;
-            int sz = c[o] | (c[o + 1] << 8) | (c[o + 2] << 16) | (c[o + 3] << 24);
-            if (sz < 8 || (long)o + 32 + sz > len) break;
-            if (DetectKind(c, o + 32) != ImgKind.Png) break;
-            int nat = PngChunkWalk(c, o + 32, sz);
-            if (nat <= 0 || nat > sz) break;
-            recs.Add(new StoreRec { Off = o, Size = sz, Id = c[o + 14] | (c[o + 15] << 8) });
-            o = (o + 32 + sz + 3) & ~3;
+            if (Le32u(c, b + o + 4) != 0x20) return null;
+            long sz = Le32u(c, b + o);
+            if (sz < 8 || o + 32 + sz > len) return null;
+            // A record in another format gets no slot, but must not hide the rest of the store.
+            ImgKind k = PinnedKind(c, b + o + 32, (int)sz);
+            if (k != ImgKind.Raw)
+                recs.Add(new StoreRec { Off = b + o, Size = (int)sz, Id = c[b + o + 14] | (c[b + o + 15] << 8), ImgOff = b + o + 32, Kind = k });
+            o = (int)((o + 32 + sz + 3) & ~3L);
         }
         return recs.Count >= 16 && o >= len && o <= len + 3 ? recs : null;
+    }
+
+    // ---- MSI image bank ----
+    // ["$MsI$"][u16 count] then count records, unaligned: [u16 id][u32 size][image].
+    static readonly byte[] MsiMagic = "$MsI$"u8.ToArray();
+
+    static List<StoreRec>? WalkMsiBank(byte[] c, int b)
+    {
+        int count = c[b + 5] | (c[b + 6] << 8);
+        if (count == 0) return null;
+        var recs = new List<StoreRec>();
+        long o = b + 7;
+        for (int i = 0; i < count; i++)
+        {
+            if (o + 6 > c.Length) return null;
+            int id = c[o] | (c[o + 1] << 8);
+            long sz = Le32u(c, (int)o + 2);
+            if (o + 6 + sz > c.Length) return null;
+            ImgKind k = PinnedKind(c, (int)o + 6, (int)sz);
+            if (k != ImgKind.Raw)
+                recs.Add(new StoreRec { Off = (int)o, Size = (int)sz, Id = id, ImgOff = (int)o + 6, Kind = k, Bank = true });
+            o += 6 + sz;
+        }
+        return recs.Count > 0 ? recs : null;
+    }
+
+    // Kind of the image filling a pinned record; Raw when it is no image or does not end inside.
+    static ImgKind PinnedKind(byte[] c, int off, int size)
+    {
+        if (size < 8) return ImgKind.Raw;
+        ImgKind k = DetectKind(c, off);
+        bool ok = k switch
+        {
+            ImgKind.Png => PngChunkWalk(c, off, size) > 0,
+            ImgKind.Jpeg => LastEoi(c, off, size) > off,
+            ImgKind.Bmp => size >= 26 && Le32u(c, off + 2) <= (uint)size,
+            ImgKind.Gif => true,
+            _ => false,
+        };
+        return ok ? k : ImgKind.Raw;
+    }
+
+    // Every ASUS store and MSI bank in `c`, in offset order.
+    static List<StoreRec> FindRecords(byte[] c)
+    {
+        var all = new List<StoreRec>();
+        int next = 0;
+        for (int i = 0; i + 13 <= c.Length; i++)
+        {
+            if (i < next) { i = next - 1; continue; }
+            List<StoreRec>? recs = null;
+            if (c[i] == (byte)'$' && c.AsSpan(i, 5).SequenceEqual(MsiMagic)) recs = WalkMsiBank(c, i);
+            else if (i + 68 <= c.Length && c[i + 8] == 0x20 && c[i + 12] == 0xFF && c[i + 13] == 0xFF && c[i + 4] == 0)
+            {
+                recs = WalkStore(c, i, c[i] | (c[i + 1] << 8) | (c[i + 2] << 16));
+                if (recs == null && i == 0) recs = WalkStore(c, 0, c.Length);
+            }
+            if (recs == null) continue;
+            all.AddRange(recs);
+            next = recs[^1].ImgOff + recs[^1].Size;
+        }
+        return all;
+    }
+
+    // Stores and banks lying directly in the decoded blob: only the image bytes are patched.
+    static void AddPinnedSlots(List<Slot> slots, byte[] d)
+    {
+        foreach (var r in FindRecords(d))
+        {
+            (int w, int h) = Dims(r.Kind, d, r.ImgOff);
+            slots.Add(new Slot
+            {
+                Model = SlotModel.PinnedRec, IsBank = r.Bank,
+                BlobOff = r.ImgOff, RecOff = r.Off, ImgId = r.Id,
+                Kind = r.Kind, Width = w, Height = h,
+                Content = d,               // the blob itself: ContSwap commits into it in place
+                ImgOff = r.ImgOff, ImgLen = r.Size,
+            });
+        }
     }
 
     static void AddStoreSlots(List<Slot> slots, List<StoreRec> recs, int secOff, int hdr, int pay, int secEnd,
@@ -415,17 +477,17 @@ static class ImageSwap
     {
         foreach (var r in recs)
         {
-            (int w, int h) = Dims(ImgKind.Png, content, r.Off + 32);
+            (int w, int h) = Dims(r.Kind, content, r.ImgOff);
             slots.Add(new Slot
             {
-                Model = SlotModel.StoreRecord,
+                Model = SlotModel.StoreRecord, IsBank = r.Bank,
                 BlobOff = secOff, HdrSize = hdr, PayOff = pay, SecEnd = secEnd,
                 Props = props, Dict = dic,
                 Lc = props % 9, Lp = (props / 9) % 5, Pb = props / 45,
                 ContentLen = content.Length, StreamLen = secEnd - pay - 13, FramedLen = secEnd - pay,
-                Kind = ImgKind.Png, Width = w, Height = h,
+                Kind = r.Kind, Width = w, Height = h,
                 Content = content,               // shared parent content: StoreSwap mutates it in place
-                ImgOff = r.Off + 32, ImgLen = r.Size,
+                ImgOff = r.ImgOff, ImgLen = r.Size,
                 RecOff = r.Off, PngSize = r.Size, ImgId = r.Id,
             });
         }
@@ -447,10 +509,9 @@ static class ImageSwap
         return -1;
     }
 
-    // ---- ASUS loose-item container (x670e CAP: 128-item chain in raw blob space after
-    // the store: 107 PNG + 1 BMP + ACPI/palette/etc items). Item layout (validated):
-    //   [17B opaque][AA 02 00 @17][u24 tot@20][F8@23][u32 wrapper@24: le24==tot-24, type 18/19]
-    //   data @28, len tot-28; next item = align8(o+tot). PNG items have zero trailing pad.
+    // ---- ASUS item chain: [17 B opaque][AA 02 00][u24 tot @20][F8][u32 wrapper @24: le24 == tot-24,
+    // type 18/19][data @28] ----
+    // Next item = align8(o + tot).
     static bool ContItemOk(byte[] d, int o)
     {
         if (o + 28 > d.Length) return false;
@@ -500,15 +561,9 @@ static class ImageSwap
         }
     }
 
-    // ---- Gallery records (AMI splash galleries in raw blob space). Three verified grammars
-    // (see file header): G-A cc-record / G-B tag-len / G-C rel-end. Detection is per-record
-    // and header-driven (no FUN anchor, no chain requirement); the strict tail check at the
-    // computed end IS the verification - every grammar's length field is exact. Records that
-    // overlap an already-claimed range are skipped: the grammars deliberately overlap other
-    // models' records (G-B == the RawRecord .rsrc shape; G-C passes exact-fill ContainerItems;
-    // nested-section footprints hold their own images), so the first model to claim a range
-    // wins. Candidate-vs-candidate overlaps resolve first-start-wins (a contained/crossing
-    // record drops - a JPEG's entropy data can embed a whole inner JPEG).
+    // ---- AMI gallery records (grammars in the file header) ----
+    // Each record is checked by its exact end marker. Ranges already claimed by another model are
+    // skipped, because the grammars overlap; among gallery candidates the first start wins.
     static void ScanGallery(List<Slot> slots, byte[] d)
     {
         int n = d.Length;
@@ -519,6 +574,7 @@ static class ImageSwap
             {
                 case SlotModel.ContainerItem: claimed.Add((s.ItemOff, s.ItemOff + 28 + s.ImgLen)); break;
                 case SlotModel.RawRecord: claimed.Add((s.BlobOff, s.BlobOff + 5 + s.ImgLen)); break;
+                case SlotModel.PinnedRec: claimed.Add((s.RecOff, s.ImgOff + s.ImgLen)); break;
                 default:
                     // Section/StoreRecord/FreeformRec: their compressed stream occupies
                     // [BlobOff, SecEnd) of this blob; images inside belong to those models.
@@ -585,10 +641,8 @@ static class ImageSwap
                     }
                 }
             }
-            // G-C: [le24 B@i][u8 tag@i+3][image@i+4] - B == 4 + image length; end == i + B
-            // (Z97Ex4 0x25B3D8: 259/259 strict-verified; the u8 is 0x19 on every format).
-            // Mutually exclusive with G-B at the same i: the image's first byte (FF/89/47/42,
-            // never 0) pushes G-B's le32@i+1 past the 16 MB cap whenever G-C passes here.
+            // G-C: [le24 B][u8 tag][image], end == i + B. Cannot also match G-B at the same i, whose
+            // length would exceed the 16 MB cap.
             if (d[i + 3] == 0x18 || d[i + 3] == 0x19)
             {
                 int B = d[i] | (d[i + 1] << 8) | (d[i + 2] << 16);
@@ -623,9 +677,8 @@ static class ImageSwap
         }
     }
 
-    // Strict tail check at imgOff+imgLen: the grammar length fields are exact, so the end
-    // marker must sit exactly there. JPEG EOI / PNG IEND+CRC (AE 42 60 82 as stored) /
-    // GIF ';' / BMP bfSize == imgLen.
+    // The end marker must sit exactly at imgOff+imgLen: JPEG EOI, PNG IEND+CRC, GIF ';', or BMP bfSize
+    // == imgLen.
     static bool GalTail(byte[] d, int imgOff, int imgLen, ImgKind k)
     {
         long end = (long)imgOff + imgLen;
@@ -648,10 +701,8 @@ static class ImageSwap
         return false;
     }
 
-    // G-A codec-02 record data: [22 B opaque][BITMAPINFOHEADER @+22][pixels (+ optional AND
-    // mask)]. Verified on the AB350 records: u16@+20 is 00 00 (not a header length), biSize
-    // @+22 = 40, dims at info+4/+8, biSizeImage = the IMAGE rows only (h field = 2x rows:
-    // icon + mask). No image magic, so this header check IS the verification.
+    // G-A DIB data: [22 B opaque][BITMAPINFOHEADER][pixels + optional AND mask]. There is no magic, so
+    // this header check is the verification.
     static bool GalDibOk(byte[] d, int off, int imgLen)
     {
         if (imgLen < 34 || off + 34 > d.Length) return false;
@@ -662,12 +713,8 @@ static class ImageSwap
         return w >= 1 && w <= 8192 && h >= 1 && h <= 8192;
     }
 
-    // DIB record data = [22 B opaque][BITMAPINFOHEADER][pixels (+ optional AND mask)].
-    // Synthesize the 14-byte BMP file header (offBits = 14) so GDI+, the GUI preview and
-    // the vision QC can open the record. biHeight is normalized to the rows that actually
-    // fit: the observed AB350 records use h = 2x the image height (icon + AND mask, with
-    // biSizeImage counting the IMAGE bytes only), so a verbatim h would make GDI+ expect
-    // more pixel bytes than the record holds and the open would fail.
+    // Add a BMP file header to a DIB record so GDI+ can open it. biHeight is reduced to the rows
+    // present, because records store twice the height (icon + mask).
     public static byte[] WrapDib(byte[] dib)
     {
         if (dib.Length < 34) return dib;
@@ -700,15 +747,10 @@ static class ImageSwap
         return b;
     }
 
-    // ---- Gigabyte driver banks (A-bank): typ-0x07 driver files inside the blob's inner FV
-    // carry a 0x10 PE32+ section; its .rsrc leaf holds a chain of raw image records
-    // [u8 0x18/0x19][u32 LE dataLen][image] (dataLen == natural end for JPEG/PNG). Discovery
-    // is structure-validated end-to-end: PE magic + SizeOfHeaders+SigmaRawSize == content
-    // length + .rsrc/.reloc present + SizeOfImage formula + directory parse + leaf header
-    // (A == leafSize-1 window, u32@+24 == 0x0C, u32@+28 == 0) + record chain (natural-end
-    // exact for JPEG/PNG, tail <= 8 B). Anything short of that yields no slots for the file.
-    // Optional-header layout is the probe-verified empirical one (SoC@4 SID@8 SecAlign@0x20
-    // FileAlign@0x24 SoI@0x38 SoH@0x3C); PE32 (0x10B) banks are skipped, not guessed at.
+    // ---- Gigabyte driver banks: PE32+ section of typ-0x07 driver files, whose .rsrc leaf holds [u8
+    // 0x18/0x19][u32 LE len][image] records ----
+    // The PE fields, leaf header and record chain are all validated; any mismatch gives no slots. PE32
+    // (0x10B) banks are skipped.
     public sealed class PeRec
     {
         public int ContentOff;   // LIVE absolute blob offset of the record header ([u8][u32 len])
@@ -863,9 +905,7 @@ static class ImageSwap
         for (int ldi = 0; ldi < dirLeaves.Count; ldi++)
         {
             var (deOff, rva, size) = dirLeaves[ldi];
-            // Data-entry rva is a VA pointing AT the leaf header (records start at leafHdr+0x20):
-            // leafHdr = rstart + (rva - .rsrc VAddr). Probe-verified on F4b banks (solo file:
-            // rva 0x7060 - va 0x7000 = 0x60 = leaf hdr; chain1 probe: leaf hdr @rstart+0x60).
+            // The data-entry RVA points AT the leaf header; records start at leafHdr+0x20.
             int leafHdr = rstart + (rva - (int)va[ri]);
             int recArea = leafHdr + 0x20;
             if (leafHdr < rstart || (long)recArea > contentOff + clen10) { Bail($"leaf {ldi} hdr out of range (rva 0x{rva:X}, size 0x{size:X})"); return null; }
@@ -906,9 +946,8 @@ static class ImageSwap
             int tail = leafEnd - o;
             if (tail < 0 || tail > 8)
             {
-                // Leaf rejected AFTER its records were added: drop those records too, or they keep a
-                // LeafIdx pointing at a leaf that never made the list (crash if past the end, or a
-                // silent wrong-leaf collision when a LATER leaf is validated into that slot).
+                // Leaf rejected after its records were added: drop them too, or their LeafIdx points
+                // at the wrong leaf.
                 if (RawDbg) Console.Error.WriteLine($"[raw]   leaf {ldi}: tail {tail} outside [0,8]; dropping {count} rec(s) added by this leaf");
                 recs.RemoveRange(recStart, recs.Count - recStart);
                 continue;
@@ -971,9 +1010,7 @@ static class ImageSwap
         }
     }
 
-    // Byte-identical images across RawRecord/FreeformRec slots = one logical image displayed in
-    // several places (F4b: 515 records -> 322 distinct). A swap propagates to every instance
-    // (overwrite semantics; re-application converges).
+    // Group byte-identical images; a swap is applied to every copy.
     static void GroupTwins(List<Slot> slots)
     {
         var cand = new List<Slot>();
@@ -1037,9 +1074,7 @@ static class ImageSwap
                 }
                 case ImgKind.Dib:
                 {
-                    // [22 B opaque][BITMAPINFOHEADER @+22]: biWidth/biHeight at info+4/+8.
-                    // (u16 @+20 is 00 00 padding, NOT a header length — verified against the
-                    //  AB350 records at blob 0x863D9D/0x865690/0x866756; GalDibOk gates callers.)
+                    // [22 B opaque][BITMAPINFOHEADER]: width at info+4, height at info+8.
                     if (off + 34 > d.Length) return (0, 0);
                     return (d[off + 26] | (d[off + 27] << 8) | (d[off + 28] << 16) | (d[off + 29] << 24),
                             Math.Abs(d[off + 30] | (d[off + 31] << 8) | (d[off + 32] << 16) | (d[off + 33] << 24)));
@@ -1102,9 +1137,8 @@ static class ImageSwap
         public string Note = "";
         public bool GapFallback;        // stream came in SHORT of the slot budget (gap inside section/store)
         public int Seq;                 // global monotonic swap number - same-Off patches dedup last-wins by Seq
-        // Splice model (Gigabyte RawRecord/FreeformRec): PrevRegion != null => the orchestrator
-        // turns this into a SpliceEvent at Off replacing PrevRegion with NewContent (the walk in
-        // RomWriter step 4 patches every enclosing Size/FvLen/ExtSize field from the delta).
+        // Splice model: when set, the caller makes a SpliceEvent at Off replacing PrevRegion with
+        // NewContent; RomWriter fixes the enclosing sizes.
         public byte[]? PrevRegion;
         public byte[] NewContent = Array.Empty<byte>(); // splice replacement; IsTargetContent: the ENTIRE new section content
         public List<SwapOut> Extras = new();            // twin-file swap-outs from the same swap (same logical image)
@@ -1114,30 +1148,140 @@ static class ImageSwap
 
     static int _swapSeq;
 
-    // allowJpegConvert: when the as-is image and the lossless same-format rescue ladder both
-    // fail, may the JPEG quality ladder convert the image to JPEG anyway? GUI default true
-    // (historical behavior); the CLI passes false so infeasible pairs SKIP instead (the user
-    // can re-run with --allowjpeg for the old convert-at-all-costs behavior).
+    // allowJpegConvert: allow converting to JPEG when nothing lossless fits. GUI default true; the CLI
+    // passes false unless --allowjpeg.
     public static SwapOut Swap(Slot slot, byte[] img, Action<string>? progress = null, bool allowJpegConvert = true)
     {
+        slot.SavePristine();
+        foreach (var t in slot.TwinSlots) t.SavePristine();
+        if (slot.Model is SlotModel.StoreRecord or SlotModel.PinnedRec) img = KeepFormat(slot, img, progress);
         var so = slot.Model switch
         {
             SlotModel.StoreRecord => StoreSwap(slot, img, allowJpegConvert, progress),
-            SlotModel.ContainerItem => ContSwap(slot, img, allowJpegConvert, progress),
+            SlotModel.ContainerItem or SlotModel.PinnedRec => ContSwap(slot, img, allowJpegConvert, progress),
             SlotModel.RawRecord => RawSwap(slot, img, progress),
             SlotModel.FreeformRec => FreeformSwap(slot, img, progress),
             SlotModel.GalleryRec => GallerySwap(slot, img, allowJpegConvert, progress),
             _ => SectionSwap(slot, img, allowJpegConvert, progress),
         };
+        if (slot.Model == SlotModel.FreeformRec)
+        {
+            slot.Applied = img;
+            foreach (var t in slot.TwinSlots) t.Applied = img;
+        }
         so.Seq = Interlocked.Increment(ref _swapSeq);
         return so;
     }
 
-    // ---- Raw-record surgery (Gigabyte A-bank): replace the record inside the owning PE
-    // bank's LIVE content, apply the full PE patch set, and emit one splice per touched
-    // file (primary + one Extra per twin instance). The walk in RomWriter step 4 patches
-    // the FFS file Size, the 0x10 section Size and every enclosing FvLen/ExtSize field
-    // from the splice delta; CheckSum stays 0 (factory-invalid).
+    /// <summary>Put a swapped slot's original image back. Drop = payload offsets that no longer need
+    /// writing; Put = payloads that replace the queued one, because the same store or bank still
+    /// carries swaps of <paramref name="others"/>.</summary>
+    public static (List<int> Drop, List<SwapOut> Put) Undo(Slot slot, IReadOnlyCollection<Slot> others)
+    {
+        var drop = new List<int>();
+        var put = new List<SwapOut>();
+        if (slot.OrigRegion == null) return (drop, put);
+        switch (slot.Model)
+        {
+            case SlotModel.StoreRecord:
+            {
+                byte[] swapped = slot.CopyRegion();
+                slot.PutRegion(slot.OrigRegion);
+                if (!others.Any(o => ReferenceEquals(o.Content, slot.Content))) { drop.Add(slot.PayOff); break; }
+                byte[] Enc(bool mark) => Lzma7zEnc.Encode(slot.Content, 0, slot.Content.Length, slot.Lc, slot.Lp, slot.Pb,
+                    slot.Dict, writeEndMark: mark, numThreads: Lzma7zEnc.MtThreads);
+                byte[] framed = Enc(true);
+                if (framed.Length > slot.FramedLen) framed = Enc(false);
+                if (framed.Length > slot.FramedLen)
+                {
+                    slot.PutRegion(swapped);
+                    throw new ImageSwapInfeasibleException(
+                        $"the original image no longer fits next to the other swaps in this {slot.ModelName} " +
+                        $"({framed.Length - slot.FramedLen:N0} B over) - clear one of those first");
+                }
+                var data = new byte[slot.FramedLen];
+                Array.Fill(data, (byte)0xFF);
+                framed.CopyTo(data, 0);
+                var dec = LzmaDecoder.TryDecode(data, 0, data.Length);
+                if (dec == null || !dec.AsSpan().SequenceEqual(slot.Content))
+                {
+                    slot.PutRegion(swapped);
+                    throw new InvalidOperationException($"slot {slot.Idx}: internal - {slot.ModelName} re-decode != content");
+                }
+                put.Add(new SwapOut { Off = slot.PayOff, Slot = slot, OutKind = slot.Kind, Data = data,
+                    GapFallback = framed.Length < slot.FramedLen, Seq = Interlocked.Increment(ref _swapSeq) });
+                break;
+            }
+            case SlotModel.RawRecord:
+            {
+                // Banks whose other records are still swapped keep a splice, with this one restored.
+                var last = new Dictionary<PeFile, SwapOut>();
+                foreach (var inst in slot.TwinSlots.Prepend(slot))
+                    last[inst.Raw!] = RawApply(inst, inst.OrigRegion!).Item1;
+                foreach (var (file, so) in last)
+                {
+                    so.Seq = Interlocked.Increment(ref _swapSeq);
+                    if (others.SelectMany(o => o.TwinSlots.Prepend(o)).Any(o => ReferenceEquals(o.Raw, file))) put.Add(so);
+                    else drop.Add(so.Off);
+                }
+                break;
+            }
+            case SlotModel.FreeformRec:
+                foreach (var inst in slot.TwinSlots.Prepend(slot))
+                {
+                    inst.Applied = null;
+                    drop.Add(inst.IsTargetContent ? inst.BlobOff : inst.BlobOff + 4);
+                }
+                break;
+            default:
+                slot.PutRegion(slot.OrigRegion);
+                drop.Add(slot.Model == SlotModel.Section ? slot.PayOff : slot.BlobOff);
+                break;
+        }
+        return (drop, put);
+    }
+
+    /// <summary>True when Swap converts an image of this kind to the slot's own format first.</summary>
+    public static bool ConvertsToSlotFormat(Slot slot, ImgKind kind) =>
+        slot.Model is SlotModel.StoreRecord or SlotModel.PinnedRec
+        && kind != slot.Kind && kind != ImgKind.Raw
+        && !(slot.Kind == ImgKind.Png && !slot.IsBank)
+        && slot.Kind is (ImgKind.Jpeg or ImgKind.Png or ImgKind.Bmp);
+
+    public static byte[] EncodeBmp(Image src, int bits)
+    {
+        using var bmp = new Bitmap(src.Width, src.Height, bits == 32 ? PixelFormat.Format32bppArgb : PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp)) g.DrawImage(src, new Rectangle(0, 0, src.Width, src.Height));
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Bmp);
+        return ms.ToArray();
+    }
+
+    // Store and bank records carry no format field, and a board's bank may hold only JPEG and BMP, so
+    // its firmware may not decode anything else. Convert the image to the slot's own format first;
+    // ASUS PNG slots keep taking any format, as before.
+    static byte[] KeepFormat(Slot slot, byte[] img, Action<string>? progress)
+    {
+        ImgKind ikind = DetectKind(img, 0);
+        if (!ConvertsToSlotFormat(slot, ikind)) return img;
+        using var ms0 = new MemoryStream(img);
+        using var src = Image.FromStream(ms0);
+        byte[] res;
+        if (slot.Kind == ImgKind.Bmp) res = EncodeBmp(src, slot.BmpBits);
+        else
+        {
+            using var bmp = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp)) g.DrawImage(src, new Rectangle(0, 0, src.Width, src.Height));
+            res = slot.Kind == ImgKind.Jpeg
+                ? ColorRecolorPanel.EncodeJpeg(bmp, 100)   // too big -> the quality ladder
+                : ColorRecolorPanel.EncodePng(bmp);
+        }
+        progress?.Invoke($"converted {ikind} to {slot.Kind}, the slot's format ({res.Length:N0} B)");
+        return res;
+    }
+
+    // ---- Gigabyte raw-record swap: edit the record in the bank's LIVE content, patch the PE fields,
+    // and emit one splice per file (plus twins). CheckSum stays 0, as from the factory ----
     static SwapOut RawSwap(Slot slot, byte[] img, Action<string>? progress = null)
     {
         if (slot.Raw == null || slot.Rec == null)
@@ -1199,11 +1343,8 @@ static class ImageSwap
         long rawSizeNew = RoundUp(need, P.FileAlign);
         long deltaR = rawSizeNew - P.RsrcRawCur;
         long vSizeNew = P.RsrcVSizeCur + deltaRec;
-        // 4b. physical area-tail re-round. Step 1 changed the content length by deltaRec,
-        // but the section-table identity (SizeOfHeaders + SigmaRawSize == content length,
-        // factory-exact on every F4b bank) requires the net change to be deltaR. The
-        // .rsrc raw area tail is re-rounded to rawSizeNew so sections after the area move
-        // rigidly by deltaR (factory area pad is zeros - verified on the solo bank).
+        // 4b. Re-round the .rsrc raw area so the content changes by deltaR, not deltaRec:
+        // SizeOfHeaders + raw sizes must equal the content length.
         long areaEndPristineRel = (P.RsrcStart - P.BlobOff) + P.RsrcRawCur;
         long shift = rawSizeNew - (P.RsrcRawCur + deltaRec); // == deltaR - deltaRec
         if (shift != 0)
@@ -1237,16 +1378,8 @@ static class ImageSwap
         WriteLe32(P.Cur, P.SoIOff - P.BlobOff, soINew);
         P.RsrcRawCur = rawSizeNew;
         P.RsrcVSizeCur = vSizeNew;
-        // 5b. Re-point EVERY record slot of this bank at the live content. P.Cur is
-        // bank-RELATIVE (P.Cur[0] == d[P.BlobOff]) and may have been REPLACED by the
-        // 4b re-round, while ContentOff/BlobOff stay absolute (display + splice routing).
-        // ImageBytes slices Content[ImgOff..+ImgLen], so ImgOff/ImgLen must be
-        // Content-relative and current too. The old code set only inst.Content = P.Cur
-        // with an ABSOLUTE ImgOff -> TrimImageAt's d[off..] slice ran past the bank end
-        // -> Range ArgumentOutOfRangeException('length') on the next preview refresh
-        // (ShowSlot); the shifted later records kept Content = d with shifted absolute
-        // ImgOffs -> preview read stale-layout bytes. The CLI never hit this: it
-        // re-scans the saved ROM instead of re-rendering mutated slots.
+        // 5b. Re-point EVERY record slot at the live content: P.Cur may have been replaced in 4b, and
+        // ImgOff/ImgLen must be relative to it, or the next preview reads out of range.
         foreach (var r2 in P.Recs)
         {
             r2.Slot.Content = P.Cur;
@@ -1292,12 +1425,9 @@ static class ImageSwap
         return true;
     }
 
-    // ---- Freeform-record surgery (Gigabyte B-records + logo-type targets): wrapper content
-    // surgery (le24 += image delta, u8/GUID/trailer verbatim) + whole-record unmarked
-    // re-encode (no stream pin). Smaller -> structural pad to the original image length
-    // (delta 0); larger -> grow as-is (no quality sweep - freeform records have no stream
-    // pin; the enclosing FV gap absorbs growth, RomWriter step 7 gives a clean error on
-    // overflow). Twins propagate like RawRecord.
+    // ---- Freeform swap: adjust le24, keep u8/GUID/trailer, re-encode the whole record ----
+    // Smaller images are padded to the original length; larger ones grow, and RomWriter reports
+    // overflow. Twins are swapped too.
     static SwapOut FreeformSwap(Slot slot, byte[] img, Action<string>? progress = null)
     {
         var outs = new List<SwapOut> { FreeformApply(slot, img, progress) };
@@ -1538,14 +1668,31 @@ static class ImageSwap
         // verify: the assembled image still opens
         VerifyImageOpens(finalContent, 4, finalContent.Length - 4, slot.Idx, "assembled image");
         progress?.Invoke($"done: {encodes} encodes - {so.Note}");
+        // Commit, so the previews show the new image as they do for the other models.
+        Array.Copy(finalContent, 0, slot.Content, 0, finalContent.Length);
         return so;
     }
 
-    // ---- Store surgery (ASUS packed store): the replacement image is placed into the
-    // SHARED parent content and the whole store section is re-encoded. The section's
-    // stream length is pinned: a short stream becomes an FF gap up to the old section
-    // end (V12b hardware-proven framing), so the blob layout stays invariant.
+    // ---- ASUS store / MSI bank swap: place the image in the SHARED content and re-encode the section; a shorter
+    // stream is followed by an FF gap to the old end ----
     static SwapOut StoreSwap(Slot slot, byte[] img, bool allowJpegConvert, Action<string>? progress = null)
+    {
+        // A lossless image often misses the pinned stream by a few bytes; the stronger search finds
+        // them, so try it before giving up or converting to JPEG.
+        ImageSwapInfeasibleException first;
+        try { return StoreSwap(slot, img, false, false, progress); }
+        catch (ImageSwapInfeasibleException ex) { first = ex; }
+        if (img.Length <= slot.PngSize || DetectKind(img, 0) == ImgKind.Png)
+        {
+            progress?.Invoke("stream over its fixed length - retrying with the strongest compression…");
+            try { return StoreSwap(slot, img, false, true, progress); }
+            catch (ImageSwapInfeasibleException) { }
+        }
+        if (allowJpegConvert) return StoreSwap(slot, img, true, false, progress);
+        throw first;
+    }
+
+    static SwapOut StoreSwap(Slot slot, byte[] img, bool allowJpegConvert, bool strongest, Action<string>? progress)
     {
         int budget = slot.PngSize;
         if (budget < 8) throw new InvalidOperationException($"slot {slot.Idx}: store image budget {budget:N0} too small");
@@ -1557,20 +1704,22 @@ static class ImageSwap
         byte[] Enc(byte[] content, bool mark)
         {
             encodes++;
-            return Lzma7zEnc.Encode(content, 0, content.Length, slot.Lc, slot.Lp, slot.Pb, slot.Dict, writeEndMark: mark, numThreads: Lzma7zEnc.MtThreads);
+            return strongest
+                ? Lzma7zEnc.EncodeSmallest(content, slot.Lc, slot.Lp, slot.Pb, slot.Dict, mark)
+                : Lzma7zEnc.Encode(content, 0, content.Length, slot.Lc, slot.Lp, slot.Pb, slot.Dict, writeEndMark: mark, numThreads: Lzma7zEnc.MtThreads);
         }
         int EncLen(byte[] content, bool mark) => Enc(content, mark).Length - 13;
         // Build the full store content with the replacement placed at this record's image offset.
         byte[] Build(byte[] imgUse, ImgKind useKind, byte[] pad)
         {
             var content = (byte[])slot.Content.Clone();
-            PlaceImage(imgUse, useKind, pad, content, slot.RecOff + 32, budget);
+            PlaceImage(imgUse, useKind, pad, content, slot.ImgOff, budget);
+            if (useKind == ImgKind.Bmp) WriteLe32(content, slot.ImgOff + 2, budget);   // bfSize must equal the record size
             return content;
         }
 
-        // ---- Phase A: byte-fit + stream floor (unmarked probe = cheapest signal; the
-        // encoder round-trips the pristine content byte-exact on ASUS, so a no-edit
-        // re-encode reproduces the factory stream). Over budget -> seeds 1..6 -> JPEG ladder.
+        // ---- Phase A: byte budget and minimum stream length; over budget -> seeds 1..6 -> JPEG
+        // ladder ----
         byte[] imgUse; ImgKind useKind; string fitNote;
         if (img.Length <= budget)
         {
@@ -1605,9 +1754,8 @@ static class ImageSwap
         int pad = budget - imgUse.Length;
         progress?.Invoke($"variant: {fitNote}; pad {pad:N0} B; re-encoding store content {slot.ContentLen:N0} B toward stream {target:N0}…");
 
-        // ---- Phase B: framing ladder. Marked first (marked stream + FF gap is the
-        // hardware-proven V12b framing); if the marked stream misses the pin, try
-        // unmarked (recovers the ~1-6 B marker overhead); else fail with both deltas.
+        // ---- Phase B: framing. Marked stream + FF gap first, then unmarked (saves about 1-6 B), else
+        // fail with both deltas ----
         byte[] finalContent = Build(imgUse, useKind, MakePad(pad, 0, 7));
         byte[] framedM = Enc(finalContent, true);
         int streamM = framedM.Length - 13;
@@ -1649,21 +1797,17 @@ static class ImageSwap
         var dec = LzmaDecoder.TryDecode(data, 0, data.Length);
         if (dec == null || !dec.AsSpan().SequenceEqual(finalContent))
             throw new InvalidOperationException($"slot {slot.Idx}: internal - store re-decode != content");
-        VerifyImageOpens(finalContent, slot.ImgOff, slot.ImgLen, slot.Idx, "store image");
+        VerifyImageOpens(finalContent, slot.ImgOff, slot.ImgLen, slot.Idx, $"{slot.ModelName} image");
         progress?.Invoke($"done: {encodes} encodes - {so.Note}");
 
-        // Commit: mutate the SHARED parent content in place so later store swaps (same
-        // section -> same patch Off) build on this one. Callers dedup same-Off patches
-        // last-wins (Seq-ordered); the surviving patch's stream encodes the full
-        // accumulated content, so one application lands every store swap.
+        // Commit into the SHARED content so later store swaps build on it; the last patch per Off then
+        // carries them all.
         Array.Copy(finalContent, 0, slot.Content, 0, finalContent.Length);
         return so;
     }
 
-    // ---- Container surgery (ASUS loose-item chain): the item header (28 B, incl. the
-    // opaque 17 B prefix and the u24 length) is preserved verbatim and the data region
-    // is pinned to its original length - the blob layout is invariant and RomWriter's
-    // single big blob re-encode carries the change. No item-level re-encode.
+    // ---- ASUS container swap, and store/bank records directly in the blob: record header kept verbatim, data region pinned to its original length
+    // ----
     static SwapOut ContSwap(Slot slot, byte[] img, bool allowJpegConvert, Action<string>? progress = null)
     {
         int budget = slot.ImgLen;
@@ -1686,9 +1830,10 @@ static class ImageSwap
         int pad = budget - imgUse.Length;
         byte[] data = new byte[budget];
         PlaceImage(imgUse, useKind, MakePad(pad, 0, 7), data, 0, budget);
+        if (slot.Model == SlotModel.PinnedRec && useKind == ImgKind.Bmp) WriteLe32(data, 2, budget);   // bfSize must equal the record size
         var so = new SwapOut
         {
-            Off = slot.BlobOff,   // == the data offset (ItemOff+28)
+            Off = slot.BlobOff,   // == the data offset (container: ItemOff+28)
             Slot = slot,
             OutKind = useKind,
             PadTotal = pad,
@@ -1697,9 +1842,10 @@ static class ImageSwap
             GapFallback = false,
             Data = data,
         };
-        so.Note = $"{fitNote}; pad {pad:N0} B; data pinned to {budget:N0} B (item header verbatim; " +
-            $"17 B prefix preserved - hash unverified)";
-        VerifyImageOpens(data, 0, data.Length, slot.Idx, "container image");
+        so.Note = $"{fitNote}; pad {pad:N0} B; data pinned to {budget:N0} B " +
+            (slot.Model == SlotModel.PinnedRec ? $"({slot.ModelName} record header kept)"
+                : "(item header verbatim; 17 B prefix preserved - hash unverified)");
+        VerifyImageOpens(data, 0, data.Length, slot.Idx, $"{slot.ModelName} image");
         progress?.Invoke($"done: {so.Note}");
         // Commit: update the shared blob in place so later container swaps and previews
         // see the new bytes (Rebuild re-applies the same region idempotently).
@@ -1707,14 +1853,9 @@ static class ImageSwap
         return so;
     }
 
-    // ---- Gallery surgery (AMI splash galleries): the record header AND the image region
-    // are pinned to their original lengths - every grammar length field is a function of the
-    // image length (G-A size / G-B len / G-C B), so a same-length pin keeps the record
-    // self-describing and the blob layout invariant (ContSwap pattern; the big-blob re-
-    // encode carries the change). The codec/tag byte is rewritten where the format mapping
-    // is observed (G-A 02/04/07; G-B 18=JPEG/19=PNG on B650); G-C's u8 (0x19 on every
-    // format) stays verbatim. DIB slots keep their 20 B opaque prefix and get a canonical
-    // info header + pinned pixel area (any GDI+-openable input converts via BMP).
+    // ---- Gallery swap: record header and image length pinned ----
+    // The codec/tag byte is updated for G-A and G-B; G-C's stays 0x19. DIB slots only have their
+    // pixels replaced.
     static SwapOut GallerySwap(Slot slot, byte[] img, bool allowJpegConvert, Action<string>? progress = null)
     {
         int hdr = slot.HdrSize;              // 8 G-A / 5 G-B / 4 G-C
@@ -1728,13 +1869,9 @@ static class ImageSwap
 
         if (slot.Kind == ImgKind.Dib)
         {
-            // DIB: record data = [22 B opaque][BITMAPINFOHEADER][pixels (+ optional AND
-            // mask)]. Keep the WHOLE header region verbatim - the observed records use
-            // biHeight = 2x the image height (icon + mask), so rewriting biSize/biHeight
-            // would change the firmware's row interpretation - and replace only the pixel
-            // block, preserving the original tail bytes (mask/pad) beyond it. Width is
-            // pinned (the verbatim header fixes the row stride); height is flexible within
-            // the pixel budget. No GDI+ open-verify (the record is not a standalone image).
+            // DIB: keep the whole header verbatim (its height counts icon + mask rows) and replace
+            // only the pixels, keeping the tail. Width is pinned; height may vary within the pixel
+            // budget.
             int data = hdr;
             int biSize = (int)Le32u(slot.Content, slot.BlobOff + data + 22);
             int origW = (int)Le32u(slot.Content, slot.BlobOff + data + 26);
@@ -1753,10 +1890,8 @@ static class ImageSwap
             using var msB = new MemoryStream();
             bmpImg.Save(msB, ImageFormat.Bmp);
             byte[] bmp = msB.ToArray();
-            // GDI+ BMP layout: 14-byte file header (offBits field @10 = pixel offset),
-            // info header IMMEDIATELY after it (@14: biSize @14, biCompression @30),
-            // pixels @offBits (= 14 + biSize for GDI+ output). offBits is NOT the info
-            // header base - parsing biSize/comp from offBits reads pixel bytes instead.
+            // The info header is at 14, right after the BMP file header; offBits points at the pixels,
+            // not at the info header.
             int offBits = (int)Le32u(bmp, 10);
             int biSize2 = (int)Le32u(bmp, 14);
             int comp = (int)Le32u(bmp, 30);
@@ -1802,12 +1937,8 @@ static class ImageSwap
         string codecNote = "";
         if (useKind == ImgKind.Bmp)
         {
-            // BMP gallery records carry the factory invariant bfSize == imgLen (GalTail
-            // enforces it). Generic placement appends pad AFTER the raw file, leaving bf
-            // pointing at the un-padded size - bf-driven readers and re-scans would then
-            // treat the image as ending early. Claim the whole pinned area: the trailing
-            // pad sits inside the claimed file and GDI+ ignores it (pixel extent comes
-            // from the dimensions, not bfSize).
+            // BMP gallery records need bfSize == imgLen, so claim the whole pinned area; readers
+            // ignore the pad.
             region[hdr + 2] = (byte)(budget & 0xFF);
             region[hdr + 3] = (byte)((budget >> 8) & 0xFF);
             region[hdr + 4] = (byte)((budget >> 16) & 0xFF);
@@ -1816,9 +1947,8 @@ static class ImageSwap
         }
         if (hdr == 8)
         {
-            // G-A codec byte (02 DIB / 04 JPEG / 07 PNG observed): keep the record
-            // self-describing across format changes. BMP/GIF/Raw outputs have no observed
-            // codec - the byte stays and the note says so.
+            // G-A codec byte: 02 DIB, 04 JPEG, 07 PNG. Other formats have no known code, so the byte
+            // stays and the note says so.
             byte nc = useKind switch { ImgKind.Jpeg => 0x04, ImgKind.Png => 0x07, _ => region[3] };
             if (nc != region[3]) { region[3] = nc; codecNote = $"; codec -> {nc:X2}"; }
             else if (useKind is ImgKind.Bmp or ImgKind.Gif) codecNote = "; no codec byte for this format - kept (firmware may misread)";
@@ -1849,19 +1979,11 @@ static class ImageSwap
         return so;
     }
 
-    // Fallback variant picker - runs ONLY when the as-is image failed Phase A (over the byte
-    // budget, or every pad seed 1..60 missed the stream floor). Order:
-    //   1. same-format lossless rescue: a PNG input is re-encoded losslessly (PngEncode -
-    //      GDI+ plus manual filter/deflate variants, alpha kept) so PNG slots stay PNG;
-    //      each candidate is acceptance-tested exactly like the as-is path (byte budget, and
-    //      the stream floor at seed 7 when the model has one).
-    //   2. the JPEG quality ladder (JpegSweep): same-format for JPEG inputs, and the
-    //      cross-format conversion for everything else - gated by allowJpegConvert, or run
-    //      ungated when the slot's own format IS JPEG (then converting preserves format).
-    //   3. otherwise ImageSwapInfeasibleException -> batch callers SKIP the pair (the slot
-    //      keeps its factory image); --allowjpeg re-opens the conversion.
-    // hasFloor=false models (container/gallery: the item/record pins the data length, not a
-    // stream) skip the stream check entirely - byte-fit only.
+    // Fallbacks when the original image fails Phase A:
+    //   1. Lossless PNG re-encodes, checked like the original.
+    //   2. The JPEG ladder, if allowJpegConvert or the slot is already JPEG.
+    //   3. ImageSwapInfeasibleException.
+    // hasFloor=false (container/gallery) checks only the byte budget.
     static (byte[] Img, ImgKind Kind, string Note) FallbackVariant(Slot slot, byte[] img, ImgKind ikind,
         int budget, int target, bool hasFloor, Func<byte[], int> streamLenOf,
         Func<byte[], ImgKind, byte[], byte[]> build, bool allowJpegConvert, Action<string>? progress)
@@ -1891,9 +2013,8 @@ static class ImageSwap
             $"{slot.KindName} (JPEG conversion off); pass --allowjpeg to convert to JPEG anyway");
     }
 
-    // JPEG quality ladder: first candidate that fits the byte budget AND (hasFloor) clears
-    // the stream floor. hasFloor=false (byte-fit-only models): first quality <= budget wins.
-    // `build` assembles the candidate content (section: BuildContent; store: whole-store rebuild).
+    // JPEG quality ladder: the first quality that fits the budget and, with hasFloor, the stream
+    // floor. `build` assembles the candidate content.
     static (byte[] Img, ImgKind Kind, string Note) JpegSweep(Slot slot, byte[] img, ImgKind ikind, int budget, int target,
         bool hasFloor, Func<byte[], int> streamLenOf, Func<byte[], ImgKind, byte[], byte[]> build, Action<string>? progress)
     {
@@ -1901,10 +2022,8 @@ static class ImageSwap
         using var gimg = Image.FromStream(ms0);
         var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
         string conv = ikind == ImgKind.Jpeg ? "" : $" (converted {ikind})";
-        // Failure diagnostics: the two failure modes need different advice. (a) No quality
-        // fits the byte budget at all - the image can never reach the record size. (b) Some
-        // qualities fit the budget but the re-encoded stream busts the pin - carry the best
-        // overshoot so the caller sees how far off it was.
+        // Two failures need different advice: no quality fits the budget, or some fit but the stream
+        // is too long (report the best overshoot).
         int bestQ = -1, bestLen = int.MaxValue;
         int fitCount = 0, overBest = int.MaxValue, overBestQ = -1, overBestLen = 0;
         foreach (int q in QualityLadder)
@@ -1961,10 +2080,8 @@ static class ImageSwap
         return content;
     }
 
-    // Place img + pad into buf starting at pos, filling exactly budget bytes; returns the
-    // end pos. JPEG = COM segments before the final EOI; PNG = private ancillary chunk
-    // "bfP0" before IEND; anything else = trailing bytes. (Extracted from BuildContent so
-    // store/container surgery can place into their own buffers at their own offsets.)
+    // Place img + pad at pos, filling exactly budget bytes; returns the end. JPEG = COM segments
+    // before EOI; PNG = "bfP0" chunk before IEND; others = trailing bytes.
     static bool sFactoryFailNoted;
 
     static int PlaceImage(byte[] img, ImgKind ikind, byte[] padBytes, byte[] buf, int pos, int budget)
@@ -1995,13 +2112,9 @@ static class ImageSwap
         }
         else if (ikind == ImgKind.Png && pad > 0)
         {
-            // Factory-grammar mode (PngFactory): re-emit the user PNG as the minimal chunk
-            // sequence factory records use (IHDR [+sRGB/PLTE/tRNS] + IDAT<=8192 + IEND) at
-            // EXACTLY budget bytes - the shortfall is absorbed inside the zlib stream as an
-            // appended stored-block pad (deflate bit surgery), so no gAMA/pHYs/bfP0 or
-            // unknown chunks reach the firmware decoder (X670E black-skin fix). The surgery
-            // pad consumes padBytes[0..N], keeping the pad-tuning loops functional. Any
-            // infeasibility -> null -> the bfP0 path below (byte-identical to the old behavior).
+            // Prefer PngFactory: factory-style chunks at exactly budget bytes, so no unknown chunks
+            // reach the firmware decoder (they caused black images on X670E). Null -> the bfP0 path
+            // below.
             byte[]? fac = PngFactory.TryMake(img, budget, padBytes);
             if (fac != null)
             {
@@ -2037,6 +2150,52 @@ static class ImageSwap
         if (pos != start + budget)
             throw new InvalidOperationException($"internal: placement ended at {pos} != {start + budget}");
         return pos;
+    }
+
+    /// <summary>Structurally valid images in d (PNG, JPEG, GIF, BMP) as [Off, End). Images inside
+    /// another image, such as thumbnails, are not listed.</summary>
+    public static List<(int Off, int End)> FindImages(byte[] d)
+    {
+        var found = new List<(int, int)>();
+        for (int i = 0; i + 26 <= d.Length; i++)
+        {
+            int len = -1;
+            if (d[i] == 0x89 && DetectKind(d, i) == ImgKind.Png) len = PngChunkWalk(d, i, d.Length - i);
+            else if (d[i] == 0xFF && d[i + 1] == 0xD8 && d[i + 2] == 0xFF) len = JpegLen(d, i);
+            else if (d[i] == (byte)'G' && DetectKind(d, i) == ImgKind.Gif && d[i + 4] is (byte)'7' or (byte)'9' && d[i + 5] == (byte)'a') len = 13;
+            else if (d[i] == (byte)'B' && d[i + 1] == (byte)'M' && Le32u(d, i + 6) == 0)
+            {
+                uint bf = Le32u(d, i + 2), off = Le32u(d, i + 10), dib = Le32u(d, i + 14);
+                if (bf >= 26 && bf <= d.Length - i && off < bf && off >= 14 + dib && dib is 12 or 40 or 52 or 56 or 64 or 108 or 124) len = (int)bf;
+            }
+            if (len <= 0) continue;
+            found.Add((i, i + len));
+            i += len - 1;
+        }
+        return found;
+    }
+
+    // JPEG length from its marker chain, or -1 when it is not a complete image.
+    static int JpegLen(byte[] d, int off)
+    {
+        int p = off + 2;
+        bool frame = false, scan = false;
+        while (p + 4 <= d.Length)
+        {
+            if (d[p] != 0xFF) return -1;
+            byte m = d[p + 1];
+            if (m == 0xFF) { p++; continue; }
+            if (m == 0xD9) return frame && scan ? p + 2 - off : -1;
+            if (m < 0xC0 || m is >= 0xD0 and <= 0xD8) return -1;
+            int len = (d[p + 2] << 8) | d[p + 3];
+            if (len < 2 || (long)p + 2 + len > d.Length) return -1;
+            if (m is >= 0xC0 and <= 0xCF && m is not (0xC4 or 0xC8 or 0xCC)) frame = true;
+            p += 2 + len;
+            if (m != 0xDA) continue;
+            scan = true;
+            while (p + 1 < d.Length && !(d[p] == 0xFF && d[p + 1] != 0 && d[p + 1] is not (>= 0xD0 and <= 0xD7))) p++;
+        }
+        return p + 2 <= d.Length && d[p] == 0xFF && d[p + 1] == 0xD9 && frame && scan ? p + 2 - off : -1;
     }
 
     static void VerifyImageOpens(byte[] d, int off, int len, int slotIdx, string what)

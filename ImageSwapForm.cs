@@ -1,15 +1,5 @@
-// ImageSwapForm.cs — "Images…" dialog for the HII editor (ROM-opened blobs only).
-//
-// Lists every embedded image the scanner finds in the pristine decoded blob
-// (ImageSwap.Scan: FFS-wrapped image sections, ASUS packed-store records, and
-// ASUS loose-item container items), previews the selected slot, and lets the
-// user load their own image
-// for it. Apply runs the pinned-length surgery (ImageSwap.Swap: pad smaller
-// images with COM/bfP0 entropy tuning to hit the factory stream length EXACTLY,
-// quality-sweep larger JPEGs) on a background thread and registers a
-// RomWriter.BlobPatch in the shared list, which HiiEditorForm.SaveRom hands to
-// RomWriter.Rebuild. Patch offsets stay in original-blob coordinates; Rebuild
-// translates them through any acted splice deltas.
+// "Images" module of the Customize hub: lists the image slots, previews one, and swaps in the user's
+// image through the hub's ImageQueue.
 using System.Drawing;
 using System.IO;
 
@@ -18,59 +8,15 @@ namespace BiosEditor;
 sealed class ImageSwapForm : Form
 {
     readonly string _srcDesc;
-    readonly Action _saveRom;                          // host SaveRom() (picks up the hub's merged patch list)
+    readonly Action _saveRom;                          // the editor's SaveRom()
     readonly List<ImageSwap.Slot> _slots;
     Control? _embedHost;                               // set by CustomizeForm.EmbedIn -> Close() closes the hub
 
-    // The hub (or anyone) listens for patch-set changes and re-merges; this form
-    // no longer writes the shared list directly.
-    public event Action? PatchesChanged;
-    public event Action<int>? SlotPicked;              // slot the user selected (hub syncs the Colors tab)
-
-    public List<RomWriter.BlobPatch> SnapshotPatches() =>
-        _routed.Values.Where(r => r.IsPatch && r.Slot.OwnSec < 0).Select(r => r.Patch!).OrderBy(p => p.Off).ToList();
-
-    // ROM-wide mode: patch-model swaps of slots owned by ANOTHER section (OwnSec >= 0).
-    // Their Offs are coordinates of that section's decoded blob - the hub groups them
-    // per section and replays them onto the pristine blob captured at scan time.
-    public Dictionary<int, List<RomWriter.BlobPatch>> SnapshotSectionPatches()
-    {
-        var d = new Dictionary<int, List<RomWriter.BlobPatch>>();
-        foreach (var r in _routed.Values)
-            if (r.IsPatch && r.Slot.OwnSec >= 0)
-            {
-                if (!d.TryGetValue(r.Slot.OwnSec, out var l)) d[r.Slot.OwnSec] = l = new List<RomWriter.BlobPatch>();
-                l.Add(r.Patch!);
-            }
-        return d;
-    }
-
-    // Gigabyte raw/freeform swaps route to SPLICES (whole-region replacement), and
-    // logo-type targets to content-replacement work - neither is a BlobPatch. The hub
-    // collects these and hands them to HiiEditorForm.SaveRom, which merges them with the
-    // browser splices and runs the content-replacement Rebuilds after the main one.
-    public List<SpliceEvent> SnapshotSplices() =>
-        _routed.Values.Where(r => r.IsSplice && r.Slot.OwnSec < 0).Select(r => r.Splice!).OrderBy(e => e.Off).ToList();
-
-    public Dictionary<int, (byte[] Orig, byte[] New)> SnapshotLogoWork()
-    {
-        // Keyed by SECTION OFFSET, not slot Idx: SaveRom's logo loop runs
-        // Rebuild(rep.Rom, logoSec, New, 0, ...) and needs the section's ROM offset.
-        // IsTargetContent slots carry BlobOff == their section's offset (TryTargetSlot),
-        // and ROM-wide slots carry OwnSec == the same value.
-        var d = new Dictionary<int, (byte[] Orig, byte[] New)>();
-        foreach (var kv in _routed)
-            if (kv.Value.IsLogo && kv.Value.Logo.HasValue)
-            {
-                var sl = kv.Value.Slot;
-                d[sl.OwnSec >= 0 ? sl.OwnSec : sl.BlobOff] = kv.Value.Logo.Value;
-            }
-        return d;
-    }
+    readonly ImageQueue _queue;                        // shared with the Recolor tab
 
     public ImageSwap.Slot? CurrentSlot => SelSlot();
 
-    // Per-slot swap state
+    // The image the user loaded for a slot
     sealed class Cand
     {
         public byte[] Data = Array.Empty<byte>();
@@ -78,21 +24,6 @@ sealed class ImageSwapForm : Form
         public Image? Img;
     }
     readonly Dictionary<int, Cand> _cands = new();
-
-    // Per-slot routed swap-out: a BlobPatch (section/store/container), a splice event
-    // (Gigabyte raw/freeform), or content-replacement work (logo-type target). Exactly
-    // one of Patch/Splice/Logo is set per slot.
-    sealed class Routed
-    {
-        public RomWriter.BlobPatch? Patch;
-        public SpliceEvent? Splice;
-        public (byte[] Orig, byte[] New)? Logo;
-        public ImageSwap.Slot Slot = null!;   // owning slot (snapshot channels split by Slot.OwnSec)
-        public bool IsPatch => Patch != null;
-        public bool IsSplice => Splice != null;
-        public bool IsLogo => Logo != null;
-    }
-    readonly Dictionary<int, Routed> _routed = new();
 
     // UI
     readonly Ui.PaneHeader _hdr = new();
@@ -102,11 +33,10 @@ sealed class ImageSwapForm : Form
     readonly Label _infoOrig = new(), _infoNew = new();
     readonly ToolStripStatusLabel _status = new();
     readonly Button _bLoad = new(), _bApply = new(), _bClear = new(), _bSave = new(), _bClose = new();
-    bool _busy;
 
-    public ImageSwapForm(List<ImageSwap.Slot> slots, string srcDesc, Action saveRom)
+    public ImageSwapForm(List<ImageSwap.Slot> slots, string srcDesc, ImageQueue queue, Action saveRom)
     {
-        _slots = slots; _srcDesc = srcDesc; _saveRom = saveRom;
+        _slots = slots; _srcDesc = srcDesc; _queue = queue; _saveRom = saveRom;
         Text = $"Image swap — {srcDesc}";
         ClientSize = new Size(1280, 800);
         StartPosition = FormStartPosition.CenterParent;
@@ -115,20 +45,12 @@ sealed class ImageSwapForm : Form
         MinimumSize = new Size(980, 620);
 
         BuildUi();
-        FillGrid(_slots);
-        if (_slots.Any(s => s.OwnSec >= 0))
-        {
-            int nsec = _slots.Select(s => s.OwnSec).Distinct().Count();
-            _hdr.Status = $"{_slots.Count:N0} image slot(s) ROM-wide, {nsec} section(s) — offsets are SECTION offsets";
-            SetStatus($"The target section holds no images — a ROM-wide scan found {_slots.Count:N0} slot(s) in {nsec} other section(s). Select a slot, load your image, then Apply — saves are written on ROM save.");
-        }
-        else
-        {
-            _hdr.Status = $"{_slots.Count:N0} image slot(s)";
-            // The one explanatory note that survived the 12-20 hub rework (user:
-            // "keep that it compresses images properly so they fit").
-            SetStatus($"{_slots.Count:N0} image slots. Select a slot, load your image, then Apply — smaller pictures are padded and larger ones re-compressed to fit the slot's size budget; saves are written on ROM save.");
-        }
+        ImageQueue.FillGrid(_grid, _slots, withStream: true);
+        int nsec = _slots.Select(x => x.OwnSec).Distinct().Count();
+        _hdr.Status = $"{_slots.Count:N0} image slot(s) in {nsec} section(s)";
+        SetStatus(_slots.Count == 0 ? "No images found in this ROM."
+            : $"{_slots.Count:N0} image slots. Select a slot, load your image, then Apply — smaller pictures are padded and larger ones re-compressed to fit the slot's size budget; saves are written on ROM save.");
+        _queue.Changed += QueueChanged;
         SelectFirstRow();
     }
 
@@ -139,9 +61,7 @@ sealed class ImageSwapForm : Form
         _embedHost = host;
         TopLevel = false;
         FormBorderStyle = FormBorderStyle.None;
-        // Dock=Fill is REQUIRED: a TopLevel=false form added to a host keeps its
-        // ctor size (1280x800) otherwise — it overflows the host, clips its own
-        // right-edge buttons at the window border, and never reflows on resize.
+        // Dock=Fill is REQUIRED: a TopLevel=false form otherwise keeps its constructor size.
         Dock = DockStyle.Fill;
         host.Controls.Add(this);
         Show();
@@ -164,12 +84,8 @@ sealed class ImageSwapForm : Form
         hdrWrap.Controls.Add(_hdr);
         Controls.Add(hdrWrap);
 
-        // ---- module action bar (12-20 user feedback: the five buttons crammed
-        // into the narrow preview column looked ugly/uneven) ----
-        // Full-width strip under BOTH panes: image-edit actions grouped left,
-        // ROM/window actions pinned right. Dock order matters: this panel is
-        // added BEFORE the StatusStrip so the strip keeps the outermost bottom
-        // edge (WinForms lays same-edge docks out in reverse add order).
+        // ---- action bar under both panes (added before the StatusStrip so the strip keeps the bottom
+        // edge) ----
         var bar = new Panel { Dock = DockStyle.Bottom, Height = 52, BackColor = Ui.Bar };
         var barLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Ui.Hair };
         bar.Controls.Add(barLine);
@@ -194,6 +110,7 @@ sealed class ImageSwapForm : Form
 
         var status = new StatusStrip { Dock = DockStyle.Bottom, BackColor = Ui.Bar, SizingGrip = false };
         _status.Spring = true;
+        _status.TextAlign = ContentAlignment.MiddleLeft;   // a long line loses its end, not both ends
         status.Items.Add(_status);
         Ui.DarkBar(status);
         Controls.Add(status);
@@ -227,7 +144,7 @@ sealed class ImageSwapForm : Form
         ff.Anchor = AnchorStyles.Top | AnchorStyles.Left;
         var hint = new Label
         {
-            Text = "— by kind (jpg/png), size (1920x1080) or blob offset (0x1DD9A78)",
+            Text = "— by kind (jpeg/png), size (1920x1080) or offset (0x1DD9A78)",
             AutoSize = true,
             ForeColor = Ui.Dim,
             Font = Ui.UIFont,
@@ -239,24 +156,11 @@ sealed class ImageSwapForm : Form
         split.Panel1.Controls.Add(fbar);
 
         Ui.DarkGrid(_grid);
-        // FullRowSelect: a click anywhere on a row populates SelectedRows (the
-        // default cell mode leaves it EMPTY, and SelSlot's fallback then always
-        // picks the first visible row - clicking any row but the top silently
-        // "selects" the top one). Same trap + fix as ThemeColorPanel/ColorRecolorPanel.
+        // Needed so a click on any cell fills SelectedRows; otherwise SelSlot falls back to the first
+        // row.
         _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         _grid.MultiSelect = false;
         _grid.Dock = DockStyle.Fill;
-        _grid.Columns.Add(Ui.GridCol("#", 56));
-        _grid.Columns.Add(Ui.GridCol("blob off", 104));
-        _grid.Columns.Add(Ui.GridCol("kind", 64));
-        _grid.Columns.Add(Ui.GridCol("dims", 100));
-        _grid.Columns.Add(Ui.GridCol("budget", 92));
-        _grid.Columns.Add(Ui.GridCol("stream", 92));
-        _grid.Columns.Add(Ui.GridCol("model", 84));
-        var cStatus = Ui.GridCol("status", 200);
-        cStatus.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-        cStatus.FillWeight = 100;
-        _grid.Columns.Add(cStatus);
         _grid.SelectionChanged += (_, _) => ShowSlot();
         _grid.CellDoubleClick += (_, e) => { if (e.RowIndex >= 0) LoadImageForSel(); };
 
@@ -321,53 +225,17 @@ sealed class ImageSwapForm : Form
         };
         KeyDown += (_, e) =>
         {
-            if (e.KeyCode == Keys.Escape && !_busy) { e.Handled = true; CloseSelf(); }
+            if (e.KeyCode == Keys.Escape && !_queue.Busy) { e.Handled = true; CloseSelf(); }
         };
     }
 
     // ================= grid =================
 
-    void FillGrid(List<ImageSwap.Slot> slots)
-    {
-        // ROM-wide mode: the offset column shows the OWNING SECTION (the record offset
-        // inside it is secondary - it lives in the slot info / Desc, and the filter
-        // matches Desc too).
-        if (slots.Any(s => s.OwnSec >= 0)) _grid.Columns[1].HeaderText = "section";
-        _grid.Rows.Clear();
-        foreach (var s in slots)
-        {
-            int r = _grid.Rows.Add(
-                s.Idx.ToString(),
-                s.OwnSec >= 0 ? $"0x{s.OwnSec:X8}" : $"0x{s.BlobOff:X8}",
-                s.KindName,
-                $"{s.Width}x{s.Height}",
-                s.Budget.ToString("N0"),
-                s.StreamDisplay,
-                s.ModelName,
-                "");
-            _grid.Rows[r].Tag = s;
-            _grid.Rows[r].Cells[7].Style.ForeColor = Ui.Dim;
-        }
-    }
-
-    void ApplyFilter()
-    {
-        string f = _filter.Text.Trim();
-        foreach (DataGridViewRow row in _grid.Rows)
-        {
-            if (f.Length == 0) { row.Visible = true; continue; }
-            var s = (ImageSwap.Slot)row.Tag!;
-            bool hit = row.Cells[2].Value?.ToString()!.Contains(f, StringComparison.OrdinalIgnoreCase) == true
-                || row.Cells[3].Value?.ToString()!.Contains(f, StringComparison.OrdinalIgnoreCase) == true
-                || row.Cells[1].Value?.ToString()!.Contains(f, StringComparison.OrdinalIgnoreCase) == true
-                || s.Desc.Contains(f, StringComparison.OrdinalIgnoreCase);
-            row.Visible = hit;
-        }
-    }
+    void ApplyFilter() => ImageQueue.Filter(_grid, _filter.Text);
 
     ImageSwap.Slot? SelSlot()
     {
-        if (_grid.SelectedRows.Count > 0)
+        if (_grid.SelectedRows.Count > 0 && _grid.SelectedRows[0].Visible)
             return _grid.SelectedRows[0].Tag as ImageSwap.Slot;
         // Selection can come up empty (set pre-handle in the ctor doesn't always stick
         // across Show): fall back to the first visible row so actions never silently no-op.
@@ -400,123 +268,45 @@ sealed class ImageSwapForm : Form
     void ShowSlot()
     {
         var s = SelSlot();
-        if (s == null) return;
-        byte[] origImg = s.ImageBytes();
-        _pvOrig.Image?.Dispose();
-        _pvOrig.Image = ImageFromBytes(origImg);
-        _infoOrig.Text = s.Model switch
+        if (s == null)
         {
-            ImageSwap.SlotModel.StoreRecord =>
-                $"{s.KindName} {s.Width}x{s.Height} — packed-store record id {s.ImgId} @0x{s.RecOff:X}: image {s.PngSize:N0} B pinned — the WHOLE store shares one stream (content {s.ContentLen:N0} B → stream {s.StreamLen:N0} B), so a swap re-encodes all of it",
-            ImageSwap.SlotModel.ContainerItem =>
-                $"{s.KindName} {s.Width}x{s.Height} — container item @0x{s.ItemOff:X}: data {s.ImgLen:N0} B pinned (item header verbatim)",
-            ImageSwap.SlotModel.GalleryRec =>
-                $"{s.KindName} {s.Width}x{s.Height} — gallery record @0x{s.BlobOff:X8}" +
-                (s.OwnSec >= 0 ? $" in section 0x{s.OwnSec:X8}" : "") +
-                $": image {s.ImgLen:N0} B pinned (hdr {s.HdrSize} B verbatim)",
-            _ =>
-                $"{s.KindName} {s.Width}x{s.Height} — content {s.ContentLen:N0} B, stream {s.StreamLen:N0} B, budget {s.Budget:N0} B",
-        };
-
-        if (_cands.TryGetValue(s.Idx, out var c))
-        {
-            _pvNew.Image?.Dispose();
-            _pvNew.Image = c.Img;
-            _infoNew.Text = DescribeCandidate(s, c);
-        }
-        else
-        {
-            _pvNew.Image = null;
-            _infoNew.Text = "no image loaded — double-click a row (or Use Load Image…) to pick a file";
-            _infoNew.ForeColor = Ui.Dim;
+            _pvOrig.Image = _pvNew.Image = null;
+            _infoOrig.Text = _infoNew.Text = "";
             return;
         }
-        _infoNew.ForeColor = Ui.Muted;
-        RefreshStatusColumn();
-        SlotPicked?.Invoke(s.Idx);
+        _pvOrig.Image?.Dispose();
+        _pvOrig.Image = ImageFromBytes(s.OriginalImageBytes());
+        _infoOrig.Text = ImageQueue.Describe(s);
+
+        // The candidate keeps its picture for the next visit: detach it here, never dispose it.
+        _cands.TryGetValue(s.Idx, out var c);
+        _pvNew.Image = c?.Img;
+        _infoNew.Text = c != null ? DescribeCandidate(s, c)
+            : "no image loaded — double-click a row (or use Load Image…) to pick a file";
+        _infoNew.ForeColor = c != null ? Ui.Muted : Ui.Dim;
     }
 
-    string DescribeCandidate(ImageSwap.Slot s, Cand c)
+    static string DescribeCandidate(ImageSwap.Slot s, Cand c)
     {
         ImageSwap.ImgKind k = ImageSwap.DetectKind(c.Data, 0);
         var (w, h) = ImageSwap.Dims(k, c.Data, 0);
-        int budget = s.Budget;
-        // Model-aware plan text. The Gigabyte models do NOT pad-and-tune-to-stream
-        // like Section slots: RawRecord re-frames the record to 5 + data bytes (no
-        // pad, no quality sweep - it grows/shrinks and the bank .rsrc re-rounds),
-        // FreeformRec structurally pads smaller images to the original length
-        // (delta 0) and grows as-is when bigger. The old text claimed
-        // "pad N B, tuned to stream 0 exactly" / "JPEG quality sweep" for both -
-        // misleading (F4b E2E, 2026-12-19).
-        string plan;
-        if (s.Model == ImageSwap.SlotModel.RawRecord)
-        {
-            int delta = c.Data.Length - budget;
-            string twin = s.TwinSlots.Count > 0 ? $"; {s.TwinSlots.Count} twin instance(s) swap too" : "";
-            plan = delta <= 0
-                ? $"raw record: rec re-frames to {c.Data.Length + 5:N0} B (delta {delta:+0;-#;0} vs old {budget + 5:N0} B) — no pad, bank .rsrc re-rounds{twin}"
-                : $"OVERSIZE by {delta:N0} B — raw record grows as-is to {c.Data.Length + 5:N0} B; no pad, no JPEG quality sweep{twin}";
-        }
-        else if (s.Model == ImageSwap.SlotModel.FreeformRec)
-        {
-            int delta = c.Data.Length - budget;
-            string twin = s.TwinSlots.Count > 0 ? $"; {s.TwinSlots.Count} twin instance(s) swap too" : "";
-            plan = delta <= 0
-                ? $"fits — structural pad {budget - c.Data.Length:N0} B to the original image length (record length unchanged, delta 0){twin}"
-                : $"OVERSIZE by {delta:N0} B — record grows as-is (no quality sweep; the enclosing FV gap absorbs growth){twin}";
-        }
-        else
-        {
-            plan = k == ImageSwap.ImgKind.Jpeg || k == ImageSwap.ImgKind.Png
-                ? (c.Data.Length <= budget
-                    ? s.Model switch
-                    {
-                        ImageSwap.SlotModel.StoreRecord => $"fits — pad {budget - c.Data.Length:N0} B, whole-store re-encode toward stream {s.StreamLen:N0} (FF-gapped if short)",
-                        ImageSwap.SlotModel.ContainerItem => $"fits — pad {budget - c.Data.Length:N0} B, data pinned to {budget:N0} B (item header verbatim)",
-                        ImageSwap.SlotModel.GalleryRec => $"fits — pad {budget - c.Data.Length:N0} B, image pinned to {budget:N0} B (record header verbatim)",
-                        _ => $"fits — pad {budget - c.Data.Length:N0} B, tuned to stream {s.StreamLen:N0} exactly",
-                    }
-                    : $"OVERSIZE by {c.Data.Length - budget:N0} B — JPEG quality sweep (lossy) to shrink into the budget")
-                : $"unknown format — padded as trailing bytes ({c.Data.Length:N0} B vs budget {budget:N0} B)";
-        }
         string dims = (w == s.Width && h == s.Height)
             ? ""
             : $" | note: slot is {s.Width}x{s.Height}, image is {w}x{h} (firmware scales as it sees fit)";
-        return $"{Path.GetFileName(c.Path)} — {c.Data.Length:N0} B, {k} {w}x{h}{dims}\n{plan}";
+        return $"{Path.GetFileName(c.Path)} — {c.Data.Length:N0} B, {k} {w}x{h}{dims}\n{ImageQueue.Plan(s, k, c.Data.Length)}";
     }
 
-    void RefreshStatusColumn()
+    void QueueChanged()
     {
-        foreach (DataGridViewRow row in _grid.Rows)
-        {
-            var s = row.Tag as ImageSwap.Slot;
-            if (s == null) continue;
-            var cell = row.Cells[7];
-            if (_routed.ContainsKey(s.Idx))
-            {
-                cell.Value = "swapped — pending ROM save";
-                cell.Style.ForeColor = Ui.NodeGreen;
-            }
-            else if (Convert.ToString(cell.Value) == "working…" || Convert.ToString(cell.Value) == "FAILED"
-                || Convert.ToString(cell.Value)?.StartsWith("swapped (stream short") == true)
-            {
-                // keep transient/qualified statuses written by ApplySwap
-            }
-            else
-            {
-                cell.Value = "";
-                cell.Style.ForeColor = Ui.Dim;
-            }
-        }
+        if (IsDisposed) return;
+        _queue.RefreshStatus(_grid);
+        SetBusy(_queue.Busy);
+        if (!_queue.Busy) ShowSlot();
     }
 
     // ================= actions =================
 
-    // Where the Load dialog opens: the ROM's directory (set by MainForm on load),
-    // then the directory of the last image loaded here. Never left empty — the
-    // shell MRU may be a *search* folder, which makes the dialog treat a typed
-    // path as a search term and reject it ("The file name is not valid.", see
-    // DialogDir.cs).
+    // Load dialog folder: the ROM's, then the last image's. Never empty; see DialogDir.cs.
     string _lastDir = DialogDir.Pick(DialogDir.RomDir);
 
     void LoadImageForSel()
@@ -539,10 +329,15 @@ sealed class ImageSwapForm : Form
             {
                 SetStatus($"note: '{Path.GetFileName(dlg.FileName)}' is not a decodable image (GDI+) — it will be padded as trailing bytes");
             }
+            if (_cands.TryGetValue(s.Idx, out var old))
+            {
+                if (ReferenceEquals(_pvNew.Image, old.Img)) _pvNew.Image = null;
+                old.Img?.Dispose();
+            }
             _cands[s.Idx] = c;
             ShowSlot();
-            if (_routed.ContainsKey(s.Idx))
-                SetStatus($"candidate loaded for slot {s.Idx} — a swap is already applied there; Apply Swap replaces it");
+            if (_queue.For(s) != null)
+                SetStatus($"image loaded for slot {s.Idx} — an edit is already queued there; Apply Swap replaces it");
         }
         catch (Exception ex)
         {
@@ -559,90 +354,36 @@ sealed class ImageSwapForm : Form
         if (s == null) return;
         if (!_cands.TryGetValue(s.Idx, out var c))
         {
-            SetStatus("load an image first (double-click the row or Use Load Image…)");
+            SetStatus("load an image first (double-click the row or use Load Image…)");
             return;
         }
-        if (_busy) return;
-        SetBusy(true);
-        int rowIdx = s.Idx; // rows were added in Idx order; verify defensively
-        if (rowIdx < _grid.Rows.Count && (_grid.Rows[rowIdx].Tag as ImageSwap.Slot)?.Idx == s.Idx)
-        {
-            _grid.Rows[rowIdx].Cells[7].Value = "working…";
-            _grid.Rows[rowIdx].Cells[7].Style.ForeColor = Ui.Accent2;
-        }
-        SetStatus($"slot {s.Idx}: running pinned-length surgery…");
+        if (_queue.Busy) return;
+        SetStatus($"slot {s.Idx}: working…");
         try
         {
-            var so = await Task.Run(() => ImageSwap.Swap(s, c.Data, msg => SetStatus($"slot {s.Idx}: {msg}")));
-            // Route by model - identical to the CLI orchestrator: section/store/container
-            // -> BlobPatch; Gigabyte raw/freeform -> splice; logo-type target -> content
-            // replacement. The hub re-merges all three channels on PatchesChanged.
-            var patches = new List<RomWriter.BlobPatch>();
-            var splices = new Dictionary<int, SpliceEvent>();
-            var logoWork = new Dictionary<int, (byte[] Orig, byte[] New)>();
-            ImageSwapMode.RouteSwapOut(so, s.Idx, patches, splices, logoWork);
-            var routed = new Routed { Slot = s };
-            if (patches.Count > 0) routed.Patch = patches[0];
-            else if (splices.Count > 0)
-            {
-                if (s.OwnSec >= 0)
-                    throw new InvalidOperationException(
-                        $"slot {s.Idx}: {s.ModelName} slot of section 0x{s.OwnSec:X8} - splice-model swaps (raw/freeform) address the TARGET blob, " +
-                        "so other sections' raw/freeform slots are deferred in ROM-wide mode (gallery/container/store/section swaps route)");
-                routed.Splice = splices.OrderBy(kv => kv.Key).First().Value;
-            }
-            else if (logoWork.Count > 0) routed.Logo = logoWork.First().Value;
-            else throw new InvalidOperationException($"slot {s.Idx}: swap-out routed to nothing");
-            _routed[s.Idx] = routed;
-            SyncPatches();
-            if (rowIdx < _grid.Rows.Count)
-            {
-                _grid.Rows[rowIdx].Cells[7].Value = so.GapFallback ? "swapped (stream short — in-section gap)" : "swapped — pending ROM save";
-                _grid.Rows[rowIdx].Cells[7].Style.ForeColor = so.GapFallback ? Ui.NodeWarn : Ui.NodeGreen;
-            }
-            string kind = routed.IsPatch
-                ? (s.OwnSec >= 0 ? $"section patch — sec 0x{s.OwnSec:X8} @0x{so.Off:X8} ({so.Data.Length:N0} B region, replayed on the pristine section blob)"
-                    : $"patch @0x{so.Off:X8} ({so.Data.Length:N0} B)")
-                : routed.IsSplice ? $"splice @0x{so.Off:X8} ({routed.Splice!.Next.Length:N0} B)"
-                : $"content-replacement ({routed.Logo!.Value.New.Length:N0} B)";
-            SetStatus($"slot {s.Idx}: {so.Note} | {so.Encodes} encode(s) | {kind} queued — save the ROM (Ctrl+R) to write it");
+            var so = await _queue.ApplyAsync(s, () => c.Data, false, Path.GetFileName(c.Path), null,
+                msg => SetStatus($"slot {s.Idx}: {msg}"));
+            SetStatus($"slot {s.Idx}: {so.Note} | {so.Encodes} encode(s) | queued — save the ROM (Ctrl+R) to write it");
         }
-        catch (Exception ex)
-        {
-            if (rowIdx < _grid.Rows.Count)
-            {
-                _grid.Rows[rowIdx].Cells[7].Value = "FAILED";
-                _grid.Rows[rowIdx].Cells[7].Style.ForeColor = Ui.NodeRed;
-            }
-            SetStatus($"slot {s.Idx}: swap FAILED — {ex.Message}");
-        }
-        finally
-        {
-            SetBusy(false);
-        }
+        catch (Exception ex) { SetStatus($"slot {s.Idx}: swap FAILED — {ex.Message}"); }
     }
 
-    void ClearSwap()
+    async void ClearSwap()
     {
         var s = SelSlot();
-        if (s == null) return;
-        if (_routed.Remove(s.Idx))
+        if (s == null || _queue.Busy) return;
+        try
         {
-            SyncPatches();
-            RefreshStatusColumn();
-            SetStatus($"slot {s.Idx}: swap cleared ({_routed.Count} swap(s) still queued)");
+            SetStatus(await _queue.ClearAsync(s)
+                ? $"slot {s.Idx}: original image restored ({_queue.Count} edit(s) still queued)"
+                : $"slot {s.Idx}: no edit is queued there");
         }
-        else SetStatus($"slot {s.Idx}: no swap is queued there");
-    }
-
-    void SyncPatches()
-    {
-        PatchesChanged?.Invoke();
+        catch (Exception ex) { SetStatus($"slot {s.Idx}: clear FAILED — {ex.Message}"); }
     }
 
     void SetBusy(bool b)
     {
-        _busy = b;
+        _grid.Enabled = _filter.Enabled = !b;   // the swap rewrites data that selecting a row reads
         _bLoad.Enabled = !b;
         _bApply.Enabled = !b;
         _bClear.Enabled = !b;

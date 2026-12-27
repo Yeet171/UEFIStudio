@@ -7,10 +7,8 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <NoWarn>$(NoWarn);WFO1000</NoWarn>
-    <!-- 2026-12-20 rename (user: "a nicer name"): the user-facing identity is
-         UEFI Studio (UEFIStudio.exe); the source folder/project stays BiosEditor.
-         RootNamespace is pinned so embedded-resource names never drift with the
-         assembly name. -->
+    <!-- User-facing name is UEFI Studio; RootNamespace is pinned so embedded-resource
+         names do not depend on the assembly name. -->
     <AssemblyName>UEFIStudio</AssemblyName>
     <RootNamespace>BiosEditor</RootNamespace>
     <ApplicationIcon>app.ico</ApplicationIcon>
@@ -19,25 +17,15 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- App icon: WIN32 resource via ApplicationIcon above + .NET manifest
-         resource (fixed LogicalName) so Ui.DarkForm can set Form.Icon on every
-         window without depending on the namespace. -->
+    <!-- Fixed LogicalName so Ui.DarkForm can load the icon without the namespace. -->
     <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Native 7-Zip 26.02 LZMA1 encoder (build: native/lzma7zenc/build.bat).
-         Copied next to the exe on build AND publish; Lzma7zNative probes it at
-         startup and silently falls back to the managed engine when absent. -->
+    <!-- Native LZMA1 encoder (native/lzma7zenc/build.bat), copied next to the exe;
+         Lzma7zNative falls back to the managed engine when absent. -->
     <None Include="native\lzma7zenc\lzma7zenc.dll" Link="lzma7zenc.dll" CopyToOutputDirectory="PreserveNewest" />
-    <!-- 2026-12-21: the CLI-doc package readmes (README.txt / README-trim.txt,
-         swapped via -p:TrimPackage=true) were removed on user request -
-         "hardly useful for humans"; README.md in the repo is the only prose
-         doc. Legal docs still ship in the readme\ subfolder. -->
-    <!-- Legal: project license + upstream attributions (7-Zip/LZMA SDK public
-         domain, UEFITool BSD-2, IFRExtractor-RS BSD-2, .NET runtime; the
-         UEFI-Editor inspired-by note lives in README.md). All package docs
-         ship in the readme\ subfolder (user request 2026-12-21). -->
+    <!-- Legal: project license + upstream attributions, shipped in readme\. -->
     <None Include="LICENSE.txt" Link="readme\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="THIRD-PARTY-NOTICES.txt" Link="readme\THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

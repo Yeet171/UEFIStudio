@@ -1,29 +1,11 @@
-// ImageSwapMode.cs — headless image-swap modes.
-//
+// Headless image-swap modes.
 //   UEFIStudio.exe --imglist <rom> [--sec=0xOFF] [--dumpdir=dir]
 //   UEFIStudio.exe --imgswap <rom> (--slot=N --file=img)... [--out=rom] [--sec=0xOFF] [--allowjpeg]
-//
-// --allowjpeg: by default an image that cannot be placed in its OWN format (PNG slot +
-// PNG file that busts the byte budget / stream floor in every lossless re-encode) makes the
-// CLI SKIP that pair with a warning - the slot keeps its factory image, so PNG stays PNG
-// and transparency survives. --allowjpeg restores the old convert-at-all-costs behavior
-// (JPEG quality ladder converts the image even across formats).
-//
-// Target section: --sec, else the image-rich LZMA section (most slots from Scan; the largest
-// decoded section is the tie-break/fallback - F4b: blob2 30.4 MB/521 slots must beat blob1
-// 32.7 MB/0 slots). Slots = ImageSwap.Scan over the target's decoded blob; when the scan
-// finds nothing, ImageSwap.TryTargetSlot probes the section content as a wrapper record
-// (Gigabyte logo: a content-replacement target whose section header lives outside the blob).
-// --imglist <rom> WITHOUT --sec is the full-ROM inventory (the standing QC pass): every
-// decoded section's slot count by model, wrapper probes for sections Scan leaves empty, and
-// a TOTAL line (inventory dumps name files sec{off}_{idx}; single-target: slot{idx}).
-// --imglist prints the slot table and (with --dumpdir) writes each slot's trimmed original
-// image. --imgswap routes every swap by model: splice-model swaps (PrevRegion != null:
-// RawRecord whole-0x10-content, FreeformRec whole-record) become SpliceEvents (last-wins per
-// Off; twin instances ride along as separate events); content-replacement targets (logo)
-// queue a second Rebuild over the rebuilt ROM; everything else stays a BlobPatch (same-Off
-// last-wins). Verification re-walks the saved ROM and compares the target decode against an
-// independently assembled expected blob (pristine + patches + splices).
+// Target section: --sec, else the one with the most slots (largest section breaks ties). If Scan finds
+// nothing, the section content is probed as a wrapper record.
+// --imglist without --sec lists the whole ROM; --dumpdir writes each trimmed image.
+// --imgswap skips images that cannot fit in their own format; --allowjpeg converts them to JPEG
+// instead. The saved ROM is re-walked and compared with an independently built expected blob.
 namespace BiosEditor;
 
 static class ImageSwapMode
@@ -65,11 +47,10 @@ static class ImageSwapMode
 
             if (listMode && secOpt == null)
             {
-                // Full-ROM inventory (the standing QC pass): every decoded section, grouped.
-                // Sections Scan leaves empty get the wrapper probe (G-D standalone sections);
-                // the residual magic count keeps the report honest about what is NOT slotted.
+                // Full-ROM inventory: every decoded section. Sections Scan leaves empty get the
+                // wrapper probe; images without a slot are counted per section.
                 var seenInv = new HashSet<int>();
-                int grand = 0, secWith = 0;
+                int grand = 0, secWith = 0, missed = 0;
                 foreach (var v in w0.Vols)
                     foreach (var f in v.Files)
                         foreach (var s in f.Sections)
@@ -81,13 +62,14 @@ static class ImageSwapMode
                             for (int i = 0; i < secSlots.Count; i++) secSlots[i].Idx = i;
                             var wrap = secSlots.Count == 0 ? TryWrapProbe(rom, s) : null;
                             int total = secSlots.Count + (wrap != null ? 1 : 0);
-                            int nMagic = CountImageMagics(s.Decoded);
-                            if (total > 0 || nMagic > 0)
+                            int left = CountUnslotted(s.Decoded, wrap != null ? new List<ImageSwap.Slot> { wrap } : secSlots);
+                            missed += left;
+                            if (total > 0 || left > 0)
                             {
                                 string brk = total == 0 ? ""
                                     : $" [{string.Join(", ", secSlots.GroupBy(x => x.ModelName).OrderBy(g => g.Key).Select(g => $"{g.Key} {g.Count()}"))}{(wrap != null ? ", wrapper 1" : "")}]";
                                 Console.WriteLine($"   sec 0x{s.Off:X8} dec {s.Decoded.Length:N0} B: {total} slot(s){brk}" +
-                                    (nMagic > total ? $" (~{nMagic - total} magic(s) unslotted)" : ""));
+                                    (left > 0 ? $" ({left} image(s) without a slot)" : ""));
                             }
                             if (total > 0) secWith++;
                             grand += total;
@@ -98,7 +80,7 @@ static class ImageSwapMode
                                 if (wrap != null) DumpSlotImage(dumpDir, $"sec{s.Off:X8}_wrap", wrap);
                             }
                         }
-                Console.WriteLine($"   TOTAL: {grand} slot(s) in {secWith} section(s)");
+                Console.WriteLine($"   TOTAL: {grand} slot(s) in {secWith} section(s)" + (missed > 0 ? $"; {missed} image(s) without a slot" : ""));
                 Console.WriteLine("IMGLIST PASS");
                 return 0;
             }
@@ -115,9 +97,8 @@ static class ImageSwapMode
             }
             else
             {
-                // Image-rich target: the section with the most image slots. Scanning every
-                // decoded section is cheap (linear with fast rejection); F4b proves "largest"
-                // wrong (blob1 32.7 MB has 0 images, blob2 30.4 MB has 521).
+                // Default target: the section with the most image slots (the largest section can hold
+                // none).
                 var seen = new HashSet<int>();
                 foreach (var v in w0.Vols)
                     foreach (var f in v.Files)
@@ -132,9 +113,8 @@ static class ImageSwapMode
                 FfSection? wrapSec = null;
                 if (bestSlots == 0)
                 {
-                    // Wrapper-content sections (G-D standalone: 970EX/XAPEX/E7A70/Z97Ex4
-                    // logo sections) only matter when NO section yielded Scan slots - the
-                    // second tier keeps every currently-working target choice untouched.
+                    // Wrapper-content sections (standalone logos) are only considered when NO section
+                    // yielded Scan slots.
                     var dedup = w0.Vols.SelectMany(v => v.Files).SelectMany(f => f.Sections)
                         .Where(s => s.Decoded != null).GroupBy(s => s.Off).Select(g => g.First());
                     foreach (var s in dedup)
@@ -172,19 +152,17 @@ static class ImageSwapMode
             foreach (var s in slots)
                 Console.WriteLine($"   [{s.Idx}] {s.Desc}");
 
-            // Images in OTHER decoded sections (outside the target blob) are not slottable
-            // in this pass - note them so the inventory reconciles. (The walker can reach
-            // the same section via two paths - dedup by offset.)
+            // Note images in other decoded sections, which this pass cannot swap. Dedup by offset: the
+            // walker can reach a section by two paths.
             var notedSecs = new HashSet<int>();
             foreach (var v in w0.Vols)
                 foreach (var f in v.Files)
                     foreach (var s in f.Sections)
                     {
-                        if (ReferenceEquals(s, tsec) || s.Decoded == null || !notedSecs.Add(s.Off)) continue;
-                        int nImg = CountImageMagics(s.Decoded);
-                        if (ImageSwap.DetectKind(s.Decoded, 4) != ImageSwap.ImgKind.Raw) nImg = Math.Max(nImg, 1);
+                        if (s.Off == tsec.Off || s.Decoded == null || !notedSecs.Add(s.Off)) continue;
+                        int nImg = CountUnslotted(s.Decoded, new List<ImageSwap.Slot>());
                         if (nImg > 0)
-                            Console.WriteLine($"   note: sec 0x{s.Off:X8}: ~{nImg} image(s) outside the target (deferred - multi-target rebuild not wired)");
+                            Console.WriteLine($"   note: sec 0x{s.Off:X8}: {nImg} image(s) outside the target (deferred - multi-target rebuild not wired)");
                     }
 
             if (dumpDir != null)
@@ -245,9 +223,8 @@ static class ImageSwapMode
             else
                 Console.WriteLine("   WARNING: GROWN+shift - bytes after the target section moved (FLOP-4F-class risk on boards with absolute refs past it)");
 
-            // Logo-type targets: content-replacement Rebuild over the rebuilt ROM. The target
-            // section lies before the blob target and gap mode keeps section sizes, so the
-            // logo section offset stays valid (a GROWN shift only moves bytes AFTER the blob).
+            // Logo targets: content-replacement rebuild over the rebuilt ROM. The logo section lies
+            // before the blob, so its offset is still valid.
             foreach (var (logoSec, lv) in logoWork)
             {
                 Console.WriteLine($"   content-replacement Rebuild @0x{logoSec:X8}: {lv.Orig.Length:N0} -> {lv.New.Length:N0} B");
@@ -285,11 +262,8 @@ static class ImageSwapMode
                 src = ev.Off + ev.Prev.Length;
             }
             Array.Copy(expected, src, exp2, dst, expected.Length - src);
-            // Complete exp2 with the size-field patches Rebuild attributed (inner file/section
-            // Size, FvLen, ext-hdr ExtSize). Their offsets are already output (post-splice)
-            // coordinates - the same mapping the segment copy above implements - so they apply
-            // directly. Without this a non-zero splice delta leaves the pristine size fields
-            // where exp2 expects the patched ones (Gigabyte Run B).
+            // Apply the size-field patches Rebuild reported. Their offsets are already post-splice, so
+            // they go straight into exp2.
             foreach (var pf in repMain.PatchedFields)
             {
                 if (pf.Off < 0 || pf.Off + pf.Len > exp2.Length)
@@ -302,9 +276,8 @@ static class ImageSwapMode
             bool same;
             if (logoWork.ContainsKey(tsec.Off))
             {
-                // The target section IS a content-replacement slot (logo-type target): its
-                // final content is lv.New, checked in the per-logo loop below; the pristine
-                // exp2 comparison does not apply.
+                // Content-replacement slot: its content is checked in the per-logo loop below, not
+                // against exp2.
                 same = true;
                 Console.WriteLine("   VERIFY: target section is a content-replacement slot - compared against the new content below");
             }
@@ -386,14 +359,11 @@ static class ImageSwapMode
         }
     }
 
-    // Routes one swap-out (and its twin extras) by model:
-    //  - IsTargetContent  -> content-replacement work for a second Rebuild (last-wins per section)
-    //  - PrevRegion != null -> splice event (last-wins per Off; a re-swap of the same file
-    //    accumulates in the live PeFile/record state, so the final event carries everything)
-    //  - otherwise        -> blob patch (same-Off patches dedup last-wins; the surviving
-    //    patch's re-encoded stream carries every accumulated record change)
-    // Public: the CLI orchestrator above and the GUI hub (ImageSwapForm/CustomizeForm)
-    // must route identically, so the GUI reuses this exact helper.
+    // Route one swap (and its twins) by model:
+    // - IsTargetContent -> content replacement (last wins per section)
+    // - PrevRegion != null -> splice event (last wins per Off; live state accumulates earlier swaps)
+    // - otherwise -> blob patch (last wins per Off)
+    // The GUI does the same in ImageQueue.
     public static void RouteSwapOut(ImageSwap.SwapOut so, int slotIdx,
         List<RomWriter.BlobPatch> patches, Dictionary<int, SpliceEvent> splices,
         Dictionary<int, (byte[] Orig, byte[] New)> logoWork)
@@ -433,26 +403,39 @@ static class ImageSwapMode
         Console.WriteLine($"   dumped {p} ({img.Length:N0} B)");
     }
 
-    // Rough count of embedded image magics in a decoded section (for the deferred-image note
-    // and the inventory residual). JPEG (FF D8 FF) / PNG (8-byte sig) / GIF ('GIF8') /
-    // BMP ('BM' + plausible bfSize). Nested copies (EXIF thumbnails, embedded icons) can
-    // over-count - this is a hint, not a verification.
-    static int CountImageMagics(byte[] c)
+    // Images in a decoded section that no slot in `slots` covers, including those in nested compressed
+    // sections.
+    static int CountUnslotted(byte[] d, List<ImageSwap.Slot> slots, int depth = 0)
     {
-        int n = 0;
-        for (int i = 0; i + 8 <= c.Length; i++)
+        var covered = new List<(int Lo, int Hi)>();
+        foreach (var s in slots)
         {
-            if (c[i] == 0x89 && c[i + 1] == 0x50 && c[i + 2] == 0x4E && c[i + 3] == 0x47
-                && c[i + 4] == 0x0D && c[i + 5] == 0x0A && c[i + 6] == 0x1A && c[i + 7] == 0x0A) { n++; i += 7; }
-            else if (c[i] == (byte)'G' && c[i + 1] == (byte)'I' && c[i + 2] == (byte)'F' && c[i + 3] == (byte)'8') { n++; i += 3; }
-            else if (c[i] == 0xFF && c[i + 1] == 0xD8 && c[i + 2] == 0xFF) { n++; i += 2; }
-            else if (c[i] == (byte)'B' && c[i + 1] == (byte)'M')
-            {
-                int bf = c[i + 2] | (c[i + 3] << 8) | (c[i + 4] << 16) | (c[i + 5] << 24);
-                if (bf >= 26 && bf <= c.Length - i) { n++; i += 5; }
-            }
+            if (s.Model == ImageSwap.SlotModel.RawRecord) covered.Add((s.BlobOff, s.BlobOff + 5 + s.ImgLen));
+            else if (ReferenceEquals(s.Content, d)) covered.Add((s.ImgOff, s.ImgOff + s.ImgLen));
         }
+        int n = ImageSwap.FindImages(d).Count(im => !covered.Any(c => im.Off < c.Hi && c.Lo < im.End));
+        if (depth >= 4) return n;
+
+        // Sections Scan decoded: reuse their content. The rest come from the walker.
+        var done = new HashSet<int>();
+        foreach (var g in slots.Where(s => s.SecEnd > 0 && !ReferenceEquals(s.Content, d)).GroupBy(s => s.BlobOff))
+        {
+            done.Add(g.Key);
+            n += CountUnslotted(g.First().Content, g.ToList(), depth + 1);
+        }
+        var none = new List<ImageSwap.Slot>();
+        foreach (var s in NestedSections(d))
+            if (s.Decoded != null && done.Add(s.Off)) n += CountUnslotted(s.Decoded, none, depth + 1);
         return n;
+    }
+
+    static IEnumerable<FfSection> NestedSections(byte[] d)
+    {
+        var w = new FfWalker(d);
+        w.ScanImage(Array.Empty<int>());
+        if (w.Vols.Count > 0) return w.Vols.SelectMany(v => v.Files).SelectMany(f => f.Sections).ToList();
+        try { return w.WalkFileSections(0, 0, (uint)d.Length); }   // bare sections, no volume
+        catch (Exception ex) when (ex is IndexOutOfRangeException or ArgumentException) { return Array.Empty<FfSection>(); }
     }
 
     static string Md5(byte[] d) => Convert.ToHexString(System.Security.Cryptography.MD5.HashData(d)).ToLowerInvariant();

@@ -44,19 +44,22 @@ before/after preview and gray protection.*
 - **HII editor** - field-level edits with a session edit queue, undo,
   and prompt/help string renaming.
 - **Customization hub** - *Images*: inventory and swap every embedded
-  image slot, across all five slot models found in the wild (ASRock
-  nested sections, ASUS packed stores and loose containers, Gigabyte
-  raw records and freeform records). *Recolor*: per-image HSV shift
+  image slot, across the slot models found in the wild (ASRock nested
+  sections, ASUS packed stores and loose containers, Gigabyte raw
+  records and freeform records, MSI image banks). *Recolor*: per-image HSV shift
   with live preview.
 - **Microcode swap** - splice newer/covering CPU microcode containers
   in from another BIOS, with a chipset-era check.
+- **AGESA swap** *(experimental)* - on AM4/AM5 images, list the AMD
+  PSP/BIOS directories and take the low 16 MB region from another ROM.
 - **Byte-exact ROM rebuild** - a factory-exact LZMA1 optimal encoder
   (no-edit saves reproduce vendor-compressed sections byte-for-byte)
   and a gap-mode rebuilder that keeps every other address untouched.
   Verified on a 97-board sweep (589 checks, 0 failures; every no-edit
   save byte-identical to factory).
 - **Headless CLI** - `--romsave`, `--imglist`, `--imgswap`,
-  `--ucodeswap`, `--suppwhy`, `--rename`, and more.
+  `--ucodeswap`, `--agesalist`, `--ocreport`, `--suppwhy`, `--rename`,
+  and more.
 
 ## Building & running
 

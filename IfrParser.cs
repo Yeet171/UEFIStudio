@@ -1,7 +1,7 @@
-// Provenance: transcription of IFRExtractor-RS 1.6.1 uefi_parser.rs (c) 2018 LongSoft, BSD-2-Clause. See THIRD-PARTY-NOTICES.txt item 4.
-// Transcription of IFRExtractor-RS 1.6.1 (nom 4.2.3) uefi_parser.rs, IFR side:
-// Rd cursor, opcode Debug-names, op stream (many1), per-opcode field parsers.
-// Every quirk of the Rust original is preserved on purpose (notes per member).
+// Provenance: transcription of IFRExtractor-RS 1.6.1 uefi_parser.rs (c) 2018 LongSoft, BSD-2-Clause.
+// See THIRD-PARTY-NOTICES.txt item 4.
+// IFR side: cursor, opcode names, op stream and per-opcode field parsers. The original's quirks are
+// kept on purpose.
 namespace BiosEditor;
 
 sealed class ParseFail : Exception
@@ -239,10 +239,8 @@ sealed class HiiFields
 
 static class IfrParsers
 {
-    // Dispatch: parse fields for one op. False on any field-parse failure (Rust: if-let-Ok guard in the
-    // form pass). Opcodes with no known field layout parse as "nothing" (Ok, no fields): they have no
-    // id-collection arm and no editor display need yet; op-stream boundaries never depend on them.
-    // NOTE: like nom-without-complete!, trailing unconsumed bytes are allowed (parser succeeds anyway).
+    // Parse one op's fields; false on failure. Opcodes without a known layout succeed with no fields,
+    // and trailing bytes are allowed.
     public static bool TryParseFields(byte[] blob, IfrOp op)
     {
         if (!op.HasData) return false; // Rust would Data.unwrap()-panic here; id arms never see len==2 in this blob.

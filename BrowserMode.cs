@@ -1,15 +1,7 @@
-// BrowserMode.cs — headless self-test for the Form Browser model (UEFIStudio.exe --browser).
-//
+// Headless self-test for the Form Browser model.
 //   UEFIStudio.exe --browser <ifrblob> [--setup=<setupdata.bin>] [--amitse=<amitse.bin>]
-//
-// Ground truth (staged files, site-verified): 297 forms / 9349 questions
-// (Num 5764, OneOf 3087, Ref 351, CheckBox 126, String 21) / 2855 suppressions /
-// 84 varStores / 20 menu entries / 7 fingerprint-null questions -> 9342 FP hits.
-//
-// PASS criteria: tests 1-5 + 7. Test 6 (double-unsuppress round-trip) is a
-// REPORTED diagnostic: after M1 the fast-path suppressions re-parse with
-// Start'==End', so a second unsuppress-all is a no-op and M2==M1 by design —
-// the original End offset is unrecoverable from M1's parse.
+// Passes on tests 1-5 and 7. Test 6 (double unsuppress) is only reported: the original End offset
+// cannot be recovered after the first pass.
 using System.Text;
 
 namespace BiosEditor;
@@ -126,11 +118,8 @@ static class BrowserMode
                 Console.WriteLine($"      S{i}: orig 0x{s0.Start:X8}..0x{s0.End:X8}   M1 0x{(s1?.Start ?? -1):X8}..0x{(s1?.End ?? -1):X8}");
             }
 
-            // ---- test 7: symmetry — unsuppress subset K, then re-suppress, == orig ----
-            // Two-pass: pass 1 = DeriveSplices (K unsuppressed) over the original blob,
-            // recording each event's output coordinate. Pass 2 undoes every pass-1 event
-            // at its M1 coordinate: insert undone by delete(Prev=inserted bytes), delete
-            // undone by insert(Next=deleted bytes). Result must be byte-identical to orig.
+            // ---- test 7: unsuppress a subset, undo each event at its output coordinate, expect the
+            // original bytes ----
             Console.WriteLine();
             Console.WriteLine("== test 7 (PASS criterion): symmetry — K unsuppressed then re-suppressed ==");
             var model7 = BrowserModel.Build(blob, frms, id => $"(str 0x{id:X4})");

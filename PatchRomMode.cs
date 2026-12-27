@@ -1,13 +1,7 @@
-// PatchRomMode.cs — apply a whole decoded-blob replacement and rebuild the ROM (--patchrom).
-//
+// Replace a whole decoded blob and rebuild the ROM.
 //   UEFIStudio.exe --patchrom <rom> --blob=<blobBin> [--sec=0xOFF] [--out=<rom>]
-//
-// <blobBin> must be exactly the length of the target section's decoded blob (target =
-// --sec, else the largest decoded LZMA section). Generalizes the --romsave L1 no-edit path: the blob is placed at decOff 0
-// with zero splice events (Materialize is a no-op), then RomWriter.Rebuild re-encodes the
-// outer stream (marked-first gap mode when it fits). Use case: swap an inner LZMA record
-// (e.g. the G1 background JPEG) for a re-encoded stream of identical length without
-// touching any other blob byte. Verifies by re-walking the saved ROM.
+// <blobBin> must be exactly as long as the target section's decoded blob (--sec, else the largest
+// decoded LZMA section). The saved ROM is re-walked to verify.
 namespace BiosEditor;
 
 static class PatchRomMode

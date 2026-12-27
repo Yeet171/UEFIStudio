@@ -1,24 +1,13 @@
-// RetargetMode.cs -- headless end-to-end for menu/Ref retargets ("change where menus
-// actually take me", by form/id).
-//
-//   UEFIStudio.exe --retarget <rom> [--setmenu=<oldFid>:<newFid>] [--setref=<qid>:<newFid>]
-//                          [--list] [--cmp=<rom>] [--out=dir]
-//
-// Mirrors the GUI pipeline exactly -- AutoBind.ScanRom -> BrowserModel.Build (+Fingerprint
-// Scan/MenuScan) -> BlobDoc edits -> the same sequential RomWriter.Rebuild chain
-// HiiEditorForm.SaveRom runs -- so retargets are verifiable at byte level:
-//   --list    dumps the navigation map (AMITSE menu entries; every Ref question with
-//             Qid/target/source form) for choosing selectors.
-//   --setmenu rewrites the AMITSE menu u16 at MenuEntry.EntryOff (every entry currently
-//             pointing at oldFid) -- the byte the setup menu walks through.
-//   --setref  rewrites the IFR RefFid u16 at Op.DataOff+11 for every Ref question with
-//             that Qid (RefFid only exists when the op data is >= 13 bytes).
-// Selectors are hex, 0x-prefix optional; flags repeat for multiple retargets.
-// After the edits, each edited doc is written back into its own section (only when the
-// section was re-encodable at bind time -- same gate as the GUI), the output is written
-// as <stem>.retarget.ROM, and verification re-walks it: image length preserved + every
-// edited section decodes to pristine-decoded-with-edits-applied, byte for byte.
-// Exit: 0 pass · 1 --cmp mismatch · 2 failed check or usage · 3 no-bind/IO.
+// Headless menu/Ref retargeting by form id, using the same pipeline as the GUI.
+//   UEFIStudio.exe --retarget <rom> [--setmenu=<oldFid>:<newFid>] [--setref=<qid>:<newFid>] [--list]
+//   [--cmp=<rom>] [--out=dir]
+// --list dumps the navigation map (menu entries and Ref questions).
+// --setmenu rewrites the AMITSE menu u16 at MenuEntry.EntryOff for every entry pointing at oldFid.
+// --setref rewrites the RefFid u16 at Op.DataOff+11 for every Ref question with that Qid (needs >= 13
+// data bytes).
+// Selectors are hex, 0x optional; flags repeat. Each edited doc goes back into its own section if that
+// is re-encodable. Writes <stem>.retarget.ROM, then checks the image length and every edited section.
+// Exit: 0 pass, 1 --cmp mismatch, 2 failed check or usage, 3 no-bind/IO.
 using System.Globalization;
 using System.Security.Cryptography;
 
@@ -49,9 +38,8 @@ static class RetargetMode
         return (ParseHex16(parts[0]), ParseHex16(parts[1]));
     }
 
-    // Same write-back mapping TryOpen computes for the GUI: the candidate's section must
-    // exist in the ROM and pass RomWriter.ReEncodable, else the doc's edits stay
-    // blob-export-only (raw section / inner-file candidate with no two-level chain).
+    // Same write-back mapping as the GUI's TryOpen: the section must exist and pass
+    // RomWriter.ReEncodable, else its edits stay blob-export only.
     static void MapWriteback(FfWalker w, byte[] rom, HiiEditorForm.AutoCand? cand, BlobDoc doc)
     {
         if (cand is not { SecRomOff: >= 0 }) return;
@@ -138,9 +126,8 @@ static class RetargetMode
 
             // ---- docs (mirror ctor/LoadNew + BindCompanionMaps) ----
             var ifrDoc = new BlobDoc(r.Ifr, "IFR");
-            // The IFR Data is a carve that Rebuild places at r.DecOff inside the decoded
-            // section (the GUI's _decOff) -- mirror that onto the doc so the verify
-            // expected-construction (doc.DecOff + edit offset) lands at the right spot.
+            // The IFR Data is a carve placed at r.DecOff in the decoded section; mirror that on the
+            // doc so verify looks in the right place.
             if (r.SecRomOff >= 0) ifrDoc.DecOff = r.DecOff;
             bool ifrCanRom = false;
             if (r.SecRomOff >= 0)
@@ -231,12 +218,9 @@ static class RetargetMode
             Console.WriteLine($"   wrote {outPath} ({curRom.Length:N0} bytes); md5 {Convert.ToHexString(MD5.HashData(curRom)).ToLowerInvariant()}");
             Ck("image length preserved", curRom.Length == rom.Length, $"{rom.Length:N0} -> {curRom.Length:N0}");
 
-            // Re-walk the output: every rebuilt section must decode to pristine-decoded
-            // with the edits applied (ImageSwapMode's verification pattern). NB: several
-            // docs can be CARVES OF THE SAME SECTION (Z890-era Intel boards bind IFR and
-            // AMITSE inside one LZMA blob), so the expected buffer must apply the edits of
-            // EVERY doc sharing the section -- act carries all of them, and a per-doc exp
-            // would "fail" exactly at the sibling docs' edit sites.
+            // Re-walk the output: every rebuilt section must decode to pristine + edits. Several docs
+            // can be carves of the SAME section, so the expected buffer applies the edits of every doc
+            // sharing it.
             var w1 = new FfWalker(curRom);
             w1.ScanImage(Array.Empty<int>());
             foreach (var grp in rebuiltDocs.GroupBy(d => ReferenceEquals(d, ifrDoc) ? r.SecRomOff : d.SecRomOff))
